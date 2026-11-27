@@ -53,16 +53,65 @@ def wheel_features(cells):
     return np.float32(features)
 
 
-@lru_cache(maxsize=1)
-def model_weights():
-    with np.load(Path(__file__).with_name("meter_weights.npz")) as data:
-        return data["w"], data["b"], data["v"], data["a"]
+@lru_cache(maxsize=3)
+def load_weights(filename):
+    with np.load(Path(__file__).with_name(filename)) as data:
+        return tuple(data[key] for key in data.files)
 
 
-def classify_row(image, first, last, digits):
-    hidden_weights, hidden_bias, output_weights, output_bias = model_weights()
+def alignment_features(image, first, last):
+    step = (last - first) / 4
+    normal = np.float32([-step[1], step[0]])
+    start = first - step * 1.05
+    end = last + step * 1.05
+    height = normal * 1.2
+    source = np.float32([start - height, end - height, end + height, start + height])
+    target = np.float32([[0, 0], [95, 0], [95, 27], [0, 27]])
+    transform = cv2.getPerspectiveTransform(source, target)
+    strip = cv2.warpPerspective(image, transform, (96, 28), borderMode=cv2.BORDER_REPLICATE)
+    gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+    pixels = cv2.resize(gray, (64, 14), interpolation=cv2.INTER_AREA).astype(np.float32)
+    normalized = (pixels - pixels.mean()) / (pixels.std() + 1)
+    detail = pixels - cv2.GaussianBlur(pixels, (0, 0), 1.1)
+    detail /= detail.std() + 1
+    return np.concatenate((normalized.ravel(), detail.ravel())) * np.float32(0.055)
+
+
+def refine_line(image, first, last, weights):
+    step = (last - first) / 4
+    normal = np.float32([-step[1], step[0]])
+    w1, b1, w2, b2, w3, b3 = weights
+    features = alignment_features(image, first, last)
+    hidden = np.maximum(features @ w1 + b1, 0)
+    hidden = np.maximum(hidden @ w2 + b2, 0)
+    shifts = (hidden @ w3 + b3).reshape(2, 2)
+    points = np.float32([first, last])
+    return points + shifts[:, :1] * step + shifts[:, 1:] * normal
+
+
+def score_row(image, first, last, digits):
+    hidden_weights, hidden_bias, output_weights, output_bias = load_weights("meter_weights.npz")
     features = wheel_features(wheel_crops(image, first, last, digits))
     hidden = np.maximum(features @ hidden_weights + hidden_bias, 0)
     logits = hidden @ output_weights + output_bias
-    wheel_scores = logits.reshape(-1, digits, 10).mean(axis=0)
-    return "".join(map(str, wheel_scores.argmax(axis=1)))
+    scores = logits.reshape(-1, digits, 10).mean(axis=0)
+    ranked = np.sort(scores, axis=1)
+    # Use the weakest wheel to compare the two interpretations of the line.
+    margin = float((ranked[:, -1] - ranked[:, -2]).min())
+    return "".join(map(str, scores.argmax(axis=1))), margin
+
+
+def classify_row(image, first, last, digits):
+    direct, margin = score_row(image, first, last, digits)
+    if digits != 5:
+        return direct
+    aligned = []
+    for filename in ("meter_alignment.npz", "meter_alignment_original.npz"):
+        start, end = refine_line(image, first, last, load_weights(filename))
+        if end[0] > start[0]:
+            aligned.append(score_row(image, start, end, digits))
+    if aligned:
+        reading, confidence = max(aligned, key=lambda result: result[1])
+        if confidence >= margin + 1.1:
+            return reading
+    return direct

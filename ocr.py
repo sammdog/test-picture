@@ -261,8 +261,6 @@ def read_meter_line(image, region, digits):
     first, last = np.float32(region).reshape(2, 2)
     first *= [width - 1, height - 1]
     last *= [width - 1, height - 1]
-    first = np.rint(first)
-    last = np.rint(last)
     if last[0] <= first[0] or np.linalg.norm(last - first) < 16:
         raise ValueError("Отметьте цифры слева направо.")
     return [classify_row(image, first, last, digits)]
