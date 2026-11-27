@@ -243,6 +243,29 @@ def meter_display(image, region):
     return display, list(map(int, [left, top, right, bottom]))
 
 
+def isolate_meter_digits(image, first, last, digits):
+    # The endpoints are often clicked at the edges of the outer wheels.
+    # Sample an inset row and leave white space where the wheel borders were.
+    step = (last - first) / (digits - 1)
+    normal = np.float32([-step[1], step[0]])
+    inset = step * 0.35
+    offset = normal * 0.12
+    side = step * 0.37
+    half_height = normal * 0.48
+    target = np.float32([[0, 0], [49, 0], [49, 89], [0, 89]])
+    cells = []
+    for center in np.linspace(first + inset + offset, last - inset + offset, digits):
+        box = np.float32([
+            center - side - half_height, center + side - half_height,
+            center + side + half_height, center - side + half_height,
+        ])
+        transform = cv2.getPerspectiveTransform(box, target)
+        cell = cv2.warpPerspective(image, transform, (50, 90), borderValue=255)
+        cell = cv2.normalize(cell, None, 0, 255, cv2.NORM_MINMAX)
+        cells.append(cv2.copyMakeBorder(cell, 0, 0, 6, 6, cv2.BORDER_CONSTANT, value=255))
+    return np.hstack(cells)
+
+
 def read_meter_line(image, region, digits, tessdata_dir):
     if region is None or len(region) != 4 or not 2 <= digits <= 10:
         raise ValueError("Отметьте первый и последний целые разряды.")
@@ -258,7 +281,8 @@ def read_meter_line(image, region, digits, tessdata_dir):
     if step[0] <= 0 or np.linalg.norm(last - first) < 16:
         raise ValueError("Отметьте цифры слева направо.")
     normal = np.float32([-step[1], step[0]])
-    candidates = []
+    isolated = isolate_meter_digits(image, first, last, digits)
+    candidates = [value for value in extract_meter(isolated, tessdata_dir) if len(value) == digits]
     # Try a narrow strip as well as wider strips for tall or offset glyphs.
     for margin, half_height, shift, digit_width, out_height in (
         (0.46, 0.65, 0, 80, 120), (0.46, 0.82, 0, 80, 120), (0.43, 0.48, 0.15, 64, 100)
