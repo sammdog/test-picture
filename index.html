@@ -133,27 +133,28 @@ $('image').onclick = event => {
   $('status').textContent = 'Нажмите «Распознать».';
 };
 
-function showOutline() {
+function showOutline(points = corners) {
   const outline = $('outline');
-  const [x, y] = corners[0];
+  const [x, y] = points[0];
   const marker = $('line-start');
   marker.setAttribute('cx', 100 * x);
   marker.setAttribute('cy', 100 * y);
   const end = $('line-end');
-  const [endX, endY] = corners[corners.length - 1];
+  const [endX, endY] = points[points.length - 1];
   end.setAttribute('cx', 100 * endX);
   end.setAttribute('cy', 100 * endY);
   outline.querySelector('polyline').setAttribute('points',
-    corners.map(([x, y]) => (100 * x) + ',' + (100 * y)).join(' '));
+    points.map(([x, y]) => (100 * x) + ',' + (100 * y)).join(' '));
   outline.removeAttribute('hidden');
 }
 
 function showMeter(data, count) {
-  const input = edit('', null, data.image_size, 'Целые цифры на счётчике');
+  const suggestion = data.candidates.length === 1 ? data.candidates[0] : '';
+  const input = edit(suggestion, null, data.image_size, 'Целые цифры на счётчике');
   input.inputMode = 'numeric';
   input.placeholder = 'Введите целые цифры';
   const form = document.createElement('div');
-  if (data.candidates.length) {
+  if (data.candidates.length > 1) {
     const options = document.createElement('p');
     options.textContent = 'Варианты OCR: ';
     data.candidates.forEach(digits => {
@@ -167,7 +168,7 @@ function showMeter(data, count) {
   }
   form.append(input);
   $('result').append(form);
-  showOutline();
+  showOutline(data.line || corners);
   return () => {
     const digits = input.value.trim();
     if (!/^\d+$/.test(digits) || digits.length > count) {
@@ -302,7 +303,8 @@ $('upload').onsubmit = async event => {
     if (kind === 'meter') {
       exportDraft = showMeter(data, count);
       $('review').hidden = false;
-      $('status').textContent = data.candidates.length ? 'Выберите верный вариант или введите цифры вручную.' :
+      $('status').textContent = data.candidates.length === 1 ? 'Проверьте показание в черновике перед выгрузкой.' :
+        data.candidates.length > 1 ? 'Выберите верный вариант или введите цифры вручную.' :
         'Нет кандидатов. Проверьте, что линия заканчивается до дробных цифр и число разрядов включает ведущие нули.';
       return;
     }

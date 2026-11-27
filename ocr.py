@@ -263,7 +263,9 @@ def read_meter_line(image, region, digits):
     last *= [width - 1, height - 1]
     if last[0] <= first[0] or np.linalg.norm(last - first) < 16:
         raise ValueError("Отметьте цифры слева направо.")
-    return [classify_row(image, first, last, digits)]
+    reading, points = classify_row(image, first, last, digits)
+    line = np.clip(np.array(points) / [width - 1, height - 1], 0, 1).tolist()
+    return {"candidates": [reading], "line": line}
 
 
 def recognize(path, kind, tessdata_dir=None, region=None, meter_digits=None):
@@ -272,7 +274,7 @@ def recognize(path, kind, tessdata_dir=None, region=None, meter_digits=None):
     height, width = image.shape[:2]
     output = {"kind": kind, "image_size": [width, height], "requires_review": True}
     if line_mode:
-        return {**output, "candidates": read_meter_line(image, region, meter_digits)}
+        return {**output, **read_meter_line(image, region, meter_digits)}
     if kind == "meter":
         display, box = meter_display(image, region)
         return {**output, "box": box, "candidates": extract_meter(display, tessdata_dir)}

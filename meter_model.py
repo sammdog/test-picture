@@ -104,8 +104,7 @@ def score_row(image, first, last, digits):
 def classify_row(image, first, last, digits):
     direct, margin = score_row(image, first, last, digits)
     if digits not in {4, 5}:
-        return direct
-    aligned = []
+        return direct, (first, last)
     weights = load_weights("meter_alignment.npz")
     step = (last - first) / (digits - 1)
     normal = np.float32([-step[1], step[0]])
@@ -121,6 +120,6 @@ def classify_row(image, first, last, digits):
     ], axis=0)
     if end[0] > start[0]:
         reading, confidence = score_row(image, start, end, digits)
-        if confidence >= margin:
-            return reading
-    return direct
+        if confidence >= margin - 0.15:
+            return reading, (start, end)
+    return direct, (first, last)
