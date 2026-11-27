@@ -20,6 +20,8 @@ button:disabled { opacity: .5; cursor: default }
 .panel { min-width: 0; overflow: auto }
 #preview { position: relative }
 img { width: 100%; display: block }
+#outline { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none }
+#outline[hidden] { display: none }
 #box { position: absolute; border: 3px solid #ffca61; pointer-events: none }
 table { border-collapse: collapse; width: 100%; margin-bottom: 12px }
 td, th { padding: 5px; border: 1px solid #526783; text-align: left }
@@ -45,7 +47,8 @@ td input { min-width: 85px; width: 100% }
   <section id="review" hidden>
     <div class="panel">
       <button id="crop" type="button" hidden>Выделить область</button>
-      <div id="preview"><img id="image" alt="Загруженный документ"><div id="box" hidden></div></div>
+      <button id="tilted" type="button" hidden>Выделить наклонённое окошко</button>
+      <div id="preview"><img id="image" alt="Загруженный документ"><div id="box" hidden></div><svg id="outline" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" hidden><polygon fill="none" stroke="#ffca61" stroke-width="3" vector-effect="non-scaling-stroke"></polygon></svg></div>
     </div>
     <div class="panel">
       <h2>Черновик</h2>
@@ -68,12 +71,15 @@ let photoUrl;
 let corners = [];
 let region = null;
 let selecting = false;
+let tilted = false;
+const cornerNames = ['верхний левый', 'верхний правый', 'нижний правый', 'нижний левый'];
 
 function resetPreview() {
   $('review').hidden = true;
   $('result').replaceChildren();
   $('download').hidden = true;
   $('box').hidden = true;
+  $('outline').hidden = true;
   $('status').textContent = '';
   region = null;
   corners = [];
@@ -85,43 +91,60 @@ function resetPreview() {
   $('image').src = photoUrl;
   $('review').hidden = false;
   $('crop').hidden = false;
+  $('tilted').hidden = $('kind').value !== 'meter';
   if ($('kind').value === 'meter') $('crop').click();
 }
 
 $('photo').onchange = resetPreview;
 $('kind').onchange = resetPreview;
-$('crop').onclick = () => {
+$('crop').onclick = () => startSelection(false);
+$('tilted').onclick = () => startSelection(true);
+
+function startSelection(useTilt) {
+  tilted = useTilt;
   corners = [];
   region = null;
   selecting = true;
   $('box').hidden = true;
+  $('outline').hidden = true;
   $('download').hidden = true;
   $('result').replaceChildren();
-  $('status').textContent = 'Нажмите на верхний левый и нижний правый углы нужной области.';
-};
+  $('status').textContent = tilted ? 'Отметьте верхний левый угол ряда цифр.' :
+    'Нажмите на верхний левый и нижний правый углы нужной области.';
+}
 
 $('image').onclick = event => {
   if (!selecting) return;
   const rect = $('image').getBoundingClientRect();
   corners.push([(event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height]);
-  if (corners.length < 2) {
-    $('status').textContent = 'Теперь нажмите на нижний правый угол.';
+  if (corners.length < (tilted ? 4 : 2)) {
+    const next = tilted ? cornerNames[corners.length] : 'нижний правый';
+    $('status').textContent = 'Теперь отметьте ' + next + ' угол.';
     return;
   }
   const [[x1, y1], [x2, y2]] = corners;
-  if (x2 <= x1 || y2 <= y1) return $('crop').click();
-  region = [x1, y1, x2, y2];
+  if (!tilted && (x2 <= x1 || y2 <= y1)) return $('crop').click();
+  region = corners.flat();
   selecting = false;
-  highlight(region, [1, 1]);
+  if (tilted) showOutline();
+  else highlight(region, [1, 1]);
   $('status').textContent = 'Нажмите «Распознать».';
 };
+
+function showOutline() {
+  $('box').hidden = true;
+  $('outline').querySelector('polygon').setAttribute('points',
+    corners.map(([x, y]) => (100 * x) + ',' + (100 * y)).join(' '));
+  $('outline').hidden = false;
+}
 
 function showMeter(data) {
   const select = document.createElement('select');
   select.setAttribute('aria-label', 'Кандидаты на показание');
   select.append(new Option('Выберите цифры', ''));
   data.candidates.forEach(digits => select.append(new Option(digits, digits)));
-  const input = edit('', {box: data.box}, data.image_size, 'Цифры на счётчике');
+  const input = edit('', tilted ? null : {box: data.box}, data.image_size, 'Цифры на счётчике');
+  if (tilted) input.addEventListener('focus', showOutline);
   input.placeholder = 'Введите цифры вручную';
   select.onchange = () => { input.value = select.value; };
   const precision = document.createElement('select');
@@ -131,7 +154,8 @@ function showMeter(data) {
   const form = document.createElement('div');
   form.append(select, input, precision);
   $('result').append(form);
-  highlight(data.box, data.image_size);
+  if (tilted) showOutline();
+  else highlight(data.box, data.image_size);
   return () => {
     const digits = input.value.trim();
     if (precision.value === '' || !/^\d{1,10}$/.test(digits) || digits.length <= Number(precision.value)) {
@@ -167,17 +191,24 @@ function showReceipt(data) {
     const candidates = data.fields[source] || [];
     const candidate = candidates.length === 1 ? candidates[0] : null;
     const row = table.insertRow();
-    row.insertCell().textContent = fields[key];
+    row.insertCell().textContent = source === 'total' ? 'Сумма по документу' : fields[key];
     const cell = row.insertCell();
     const input = edit(candidate?.value || '', candidate, data.image_size, fields[key]);
     cell.append(input);
+    if (candidate?.label) {
+      const caption = document.createElement('small');
+      caption.textContent = candidate.label;
+      cell.append(document.createElement('br'), caption);
+    }
     if (candidates.length > 1) {
       const select = document.createElement('select');
       select.setAttribute('aria-label', 'Кандидаты: ' + fields[key]);
       select.append(new Option('Выберите значение', ''));
-      candidates.forEach((item, index) => select.append(new Option(item.value, index)));
+      candidates.forEach((item, index) => select.append(new Option(item.label ? item.label + ' · ' + item.value : item.value, index)));
+      let chosen = null;
+      input.addEventListener('focus', () => highlight(chosen?.box, data.image_size));
       select.onchange = () => {
-        const chosen = select.value === '' ? null : candidates[Number(select.value)];
+        chosen = select.value === '' ? null : candidates[Number(select.value)];
         input.value = chosen?.value || '';
         highlight(chosen?.box, data.image_size);
       };
@@ -253,6 +284,7 @@ $('upload').onsubmit = async event => {
     photoUrl = URL.createObjectURL(file);
     $('image').src = photoUrl;
     $('box').hidden = true;
+  $('outline').hidden = true;
     $('crop').hidden = false;
     $('download').hidden = false;
     if (kind === 'meter') {

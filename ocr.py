@@ -18,9 +18,18 @@ RECEIPT_FIELDS = {
     "resource": r"ресурс",
     "volume": r"(?:объ[её]м|расход)",
     "tariff": r"тариф",
-    "total": r"(?:итого\s+к\s+оплате|всего\s+к\s+оплате|сумма\s+к\s+оплате|к\s+оплате|итого)",
 }
 NUMBER = re.compile(r"(?<![\d.,-])[-−]?\d+(?:[ \u00a0\u202f]\d{3})*(?:[,.]\d+)?(?![\d.,])")
+
+TOTAL = re.compile(
+    r"(?<!\w)(?P<label>(?:итого|всего|сумма)\s+к\s+оплате"
+    r"(?:\s+за\s+расч[её]тный\s+период)?|итого)"
+    r"\s*[:=]?\s+(?P<amount>\d+(?:\s\d{3})*[,.]\d{2})(?![\d,.])",
+    re.I,
+)
+PERIOD_BEFORE_LABEL = re.compile(
+    r"(\b[а-яё]+\s+20\d{2})\s*\(расч[её]тный\s+период\)", re.I
+)
 
 
 def load_image(path):
@@ -135,12 +144,27 @@ def extract_receipt(rows):
     fields = {}
     for row in rows:
         line = join_words(row)
+        for match in TOTAL.finditer(line["text"]):
+            start = 0
+            evidence = []
+            for word in row:
+                end = start + len(word["text"])
+                if start < match.end() and end > match.start():
+                    evidence.append(word)
+                start = end + 1
+            value = re.sub(r"\s+", "", match["amount"]).replace(",", ".")
+            fields.setdefault("total", []).append({
+                **join_words(evidence), "value": value, "label": match["label"]
+            })
+        period = PERIOD_BEFORE_LABEL.search(line["text"])
+        if period:
+            fields.setdefault("period", []).append({**line, "value": period[1]})
         for field, label in RECEIPT_FIELDS.items():
             match = re.fullmatch(rf"\s*{label}\s*[:=]?\s+(.+)", line["text"], re.I)
             if not match:
                 continue
             raw = match[1].strip()
-            if field in {"volume", "tariff", "total"}:
+            if field in {"volume", "tariff"}:
                 amounts = list(NUMBER.finditer(raw))
                 if len(amounts) != 1 or raw[:amounts[0].start()].strip():
                     continue
@@ -149,9 +173,7 @@ def extract_receipt(rows):
     return fields
 
 
-def extract_meter(image, box, tessdata_dir):
-    left, top, right, bottom = box
-    display = image[top:bottom, left:right]
+def extract_meter(display, tessdata_dir):
     scale = min(4, max(1, 90 / display.shape[0]), 1600 / display.shape[1])
     display = cv2.resize(display, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     _, binary = cv2.threshold(display, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
@@ -188,13 +210,47 @@ def pixel_box(region, width, height):
     return box
 
 
+def meter_display(image, region):
+    height, width = image.shape
+    if region is None or len(region) != 8:
+        box = pixel_box(region, width, height)
+        left, top, right, bottom = box
+        return image[top:bottom, left:right], box
+
+    if not all(0 <= value <= 1 for value in region):
+        raise ValueError("Углы окошка должны быть внутри изображения.")
+    points = np.array(region, dtype=np.float32).reshape(4, 2)
+    points *= [width - 1, height - 1]
+    edges = np.roll(points, -1, axis=0) - points
+    cross = edges[:, 0] * np.roll(edges[:, 1], -1) - edges[:, 1] * np.roll(edges[:, 0], -1)
+    if not np.all(cross > 0):
+        raise ValueError("Отметьте четыре угла окошка по часовой стрелке.")
+    lengths = np.linalg.norm(edges, axis=1)
+    out_width = round(max(lengths[0], lengths[2]))
+    out_height = round(max(lengths[1], lengths[3]))
+    if out_width < 16 or out_height < 8:
+        raise ValueError("Область слишком мала.")
+    scale = min(1, 1600 / max(out_width, out_height))
+    out_width = max(2, round(out_width * scale))
+    out_height = max(2, round(out_height * scale))
+    target = np.float32([[0, 0], [out_width - 1, 0],
+                         [out_width - 1, out_height - 1], [0, out_height - 1]])
+    transform = cv2.getPerspectiveTransform(points, target)
+    display = cv2.warpPerspective(image, transform, (out_width, out_height),
+                                  flags=cv2.INTER_CUBIC)
+    left, top = np.floor(points.min(axis=0)).astype(int)
+    right, bottom = np.ceil(points.max(axis=0)).astype(int) + 1
+    return display, list(map(int, [left, top, right, bottom]))
+
+
 def recognize(path, kind, tessdata_dir=None, region=None):
     image = load_image(path)
     height, width = image.shape
     output = {"kind": kind, "image_size": [width, height], "requires_review": True}
-    box = pixel_box(region, width, height) if region is not None or kind == "meter" else None
     if kind == "meter":
-        return {**output, "box": box, "candidates": extract_meter(image, box, tessdata_dir)}
+        display, box = meter_display(image, region)
+        return {**output, "box": box, "candidates": extract_meter(display, tessdata_dir)}
+    box = pixel_box(region, width, height) if region is not None else None
     left, top = (0, 0) if box is None else box[:2]
     if box:
         image = image[top:box[3], left:box[2]]
