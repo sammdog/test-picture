@@ -177,25 +177,31 @@ def extract_meter(display, tessdata_dir):
     scale = min(4, max(1, 90 / display.shape[0]), 1600 / display.shape[1])
     display = cv2.resize(display, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     _, binary = cv2.threshold(display, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-    command = ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7",
-               "-c", "tessedit_char_whitelist=0123456789"]
-    if tessdata_dir:
-        command += ["--tessdata-dir", str(tessdata_dir)]
     candidates = []
     # OCR expects dark glyphs on a light background. Some odometers invert them.
     border = np.concatenate((binary[0], binary[-1], binary[:, 0], binary[:, -1]))
     if np.median(border) == 0:
         binary = cv2.bitwise_not(binary)
     for variant in (display, binary):
-        region = cv2.copyMakeBorder(variant, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
-        _, encoded = cv2.imencode(".png", region)
-        result = subprocess.run(command, input=encoded.tobytes(), capture_output=True, timeout=15)
-        if result.returncode:
-            raise ValueError(result.stderr.decode(errors="replace").strip())
-        digits = re.sub(r"\s+", "", result.stdout.decode())
-        if re.fullmatch(r"[0-9]{3,10}", digits) and digits not in candidates:
+        digits = read_meter_digits(variant, tessdata_dir)
+        if len(digits) >= 3 and digits not in candidates:
             candidates.append(digits)
     return candidates
+
+
+def read_meter_digits(display, tessdata_dir, mode="7", padding=12):
+    command = ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", mode,
+               "-c", "tessedit_char_whitelist=0123456789"]
+    if tessdata_dir:
+        command += ["--tessdata-dir", str(tessdata_dir)]
+    region = cv2.copyMakeBorder(display, padding, padding, padding, padding,
+                               cv2.BORDER_CONSTANT, value=255)
+    _, encoded = cv2.imencode(".png", region)
+    result = subprocess.run(command, input=encoded.tobytes(), capture_output=True, timeout=15)
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors="replace").strip())
+    digits = re.sub(r"\s+", "", result.stdout.decode())
+    return digits if re.fullmatch(r"[0-9]{2,10}", digits) else ""
 
 
 def pixel_box(region, width, height):
@@ -301,6 +307,20 @@ def read_meter_line(image, region, digits, tessdata_dir):
         for value in extract_meter(display, tessdata_dir):
             if len(value) == digits and value not in candidates:
                 candidates.append(value)
+    # A narrow mask removes uneven lighting and some of the wheel edges.
+    start = first - step * 0.1
+    end = last - step * 0.05
+    offset = normal * 0.4
+    corners = np.float32([start - offset, end - offset, end + offset, start + offset])
+    out_width = 80 * digits
+    target = np.float32([[0, 0], [out_width - 1, 0], [out_width - 1, 117], [0, 117]])
+    transform = cv2.getPerspectiveTransform(corners, target)
+    display = cv2.warpPerspective(image, transform, (out_width, 118), borderValue=255)
+    mask = cv2.adaptiveThreshold(display, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                 cv2.THRESH_BINARY, 47, 11)
+    compact = read_meter_digits(mask, tessdata_dir, mode="8", padding=15)
+    if len(compact) == digits and compact not in candidates:
+        candidates.append(compact)
     return candidates
 
 
