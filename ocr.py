@@ -243,10 +243,49 @@ def meter_display(image, region):
     return display, list(map(int, [left, top, right, bottom]))
 
 
-def recognize(path, kind, tessdata_dir=None, region=None):
+def read_meter_line(image, region, digits, tessdata_dir):
+    if region is None or len(region) != 4 or not 2 <= digits <= 10:
+        raise ValueError("Отметьте первый и последний целые разряды.")
+    if not all(0 <= value <= 1 for value in region):
+        raise ValueError("Точки должны быть внутри изображения.")
+    height, width = image.shape
+    first, last = np.float32(region).reshape(2, 2)
+    first *= [width - 1, height - 1]
+    last *= [width - 1, height - 1]
+    first = np.rint(first)
+    last = np.rint(last)
+    step = (last - first) / (digits - 1)
+    if step[0] <= 0 or np.linalg.norm(last - first) < 16:
+        raise ValueError("Отметьте цифры слева направо.")
+    normal = np.float32([-step[1], step[0]])
+    candidates = []
+    # Try a narrow strip as well as wider strips for tall or offset glyphs.
+    for margin, half_height, shift, digit_width, out_height in (
+        (0.46, 0.65, 0, 80, 120), (0.46, 0.82, 0, 80, 120), (0.43, 0.48, 0.15, 64, 100)
+    ):
+        offset = normal * half_height
+        center = normal * shift
+        start = first - step * margin + center
+        end = last + step * margin + center
+        corners = np.float32([start - offset, end - offset, end + offset, start + offset])
+        out_width = digits * digit_width
+        target = np.float32([[0, 0], [out_width - 1, 0],
+                             [out_width - 1, out_height - 1], [0, out_height - 1]])
+        transform = cv2.getPerspectiveTransform(corners, target)
+        display = cv2.warpPerspective(image, transform, (out_width, out_height),
+                                      flags=cv2.INTER_LINEAR if shift else cv2.INTER_CUBIC, borderValue=255)
+        for value in extract_meter(display, tessdata_dir):
+            if len(value) == digits and value not in candidates:
+                candidates.append(value)
+    return candidates
+
+
+def recognize(path, kind, tessdata_dir=None, region=None, meter_digits=None):
     image = load_image(path)
     height, width = image.shape
     output = {"kind": kind, "image_size": [width, height], "requires_review": True}
+    if kind == "meter" and meter_digits is not None:
+        return {**output, "candidates": read_meter_line(image, region, meter_digits, tessdata_dir)}
     if kind == "meter":
         display, box = meter_display(image, region)
         return {**output, "box": box, "candidates": extract_meter(display, tessdata_dir)}

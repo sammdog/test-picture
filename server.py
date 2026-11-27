@@ -68,7 +68,9 @@ class Handler(BaseHTTPRequestHandler):
                 raw_region = parse_qs(url.query).get("region", [""])[0]
                 if raw_region:
                     region = [float(value) for value in raw_region.split(",")]
-                result = recognize(path, kind, os.getenv("OCR_TESSDATA_DIR"), region)
+                raw_digits = parse_qs(url.query).get("digits", [""])[0]
+                meter_digits = int(raw_digits) if kind == "meter" and raw_digits else None
+                result = recognize(path, kind, os.getenv("OCR_TESSDATA_DIR"), region, meter_digits)
         except TimeoutExpired:
             self.send_json(504, {"error": "Распознавание заняло слишком много времени."})
             return

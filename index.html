@@ -21,7 +21,7 @@ button:disabled { opacity: .5; cursor: default }
 #preview { position: relative }
 img { width: 100%; display: block }
 #outline { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none }
-#outline[hidden] { display: none }
+#outline[hidden], #meter-settings[hidden] { display: none }
 #box { position: absolute; border: 3px solid #ffca61; pointer-events: none }
 table { border-collapse: collapse; width: 100%; margin-bottom: 12px }
 td, th { padding: 5px; border: 1px solid #526783; text-align: left }
@@ -47,8 +47,10 @@ td input { min-width: 85px; width: 100% }
   <section id="review" hidden>
     <div class="panel">
       <button id="crop" type="button" hidden>Выделить область</button>
-      <button id="tilted" type="button" hidden>Выделить наклонённое окошко</button>
-      <div id="preview"><img id="image" alt="Загруженный документ"><div id="box" hidden></div><svg id="outline" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" hidden><polygon fill="none" stroke="#ffca61" stroke-width="3" vector-effect="non-scaling-stroke"></polygon></svg></div>
+      <label id="meter-settings" hidden>Количество цифр целой части
+        <input id="meter-digits" type="number" min="2" max="10" step="1" value="5" required>
+      </label>
+      <div id="preview"><img id="image" alt="Загруженный документ"><div id="box" hidden></div><svg id="outline" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" hidden><polyline fill="none" stroke="#ffca61" stroke-width="3" vector-effect="non-scaling-stroke"></polyline><circle r="1" fill="#ffca61"></circle></svg></div>
     </div>
     <div class="panel">
       <h2>Черновик</h2>
@@ -71,15 +73,14 @@ let photoUrl;
 let corners = [];
 let region = null;
 let selecting = false;
-let tilted = false;
-const cornerNames = ['верхний левый', 'верхний правый', 'нижний правый', 'нижний левый'];
+
 
 function resetPreview() {
   $('review').hidden = true;
   $('result').replaceChildren();
   $('download').hidden = true;
   $('box').hidden = true;
-  $('outline').hidden = true;
+  $('outline').setAttribute('hidden', '');
   $('status').textContent = '';
   region = null;
   corners = [];
@@ -91,79 +92,76 @@ function resetPreview() {
   $('image').src = photoUrl;
   $('review').hidden = false;
   $('crop').hidden = false;
-  $('tilted').hidden = $('kind').value !== 'meter';
+  $('meter-settings').hidden = $('kind').value !== 'meter';
+  $('crop').textContent = $('kind').value === 'meter' ? 'Отметить линию цифр' : 'Выделить область';
   if ($('kind').value === 'meter') $('crop').click();
 }
 
 $('photo').onchange = resetPreview;
 $('kind').onchange = resetPreview;
-$('crop').onclick = () => startSelection(false);
-$('tilted').onclick = () => startSelection(true);
-
-function startSelection(useTilt) {
-  tilted = useTilt;
+$('crop').onclick = () => {
   corners = [];
   region = null;
   selecting = true;
   $('box').hidden = true;
-  $('outline').hidden = true;
+  $('outline').setAttribute('hidden', '');
   $('download').hidden = true;
   $('result').replaceChildren();
-  $('status').textContent = tilted ? 'Отметьте верхний левый угол ряда цифр.' :
-    'Нажмите на верхний левый и нижний правый углы нужной области.';
-}
+  $('status').textContent = $('kind').value === 'meter' ?
+    'Нажмите на центр первой цифры целой части.' :
+    'Нажмите на верхний левый угол нужной области.';
+};
 
 $('image').onclick = event => {
   if (!selecting) return;
+  const meter = $('kind').value === 'meter';
   const rect = $('image').getBoundingClientRect();
   corners.push([(event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height]);
-  if (corners.length < (tilted ? 4 : 2)) {
-    const next = tilted ? cornerNames[corners.length] : 'нижний правый';
-    $('status').textContent = 'Теперь отметьте ' + next + ' угол.';
+  if (corners.length === 1) {
+    if (meter) showOutline();
+    $('status').textContent = meter ? 'Нажмите на центр последней цифры перед дробной частью.' :
+      'Теперь нажмите на нижний правый угол.';
     return;
   }
   const [[x1, y1], [x2, y2]] = corners;
-  if (!tilted && (x2 <= x1 || y2 <= y1)) return $('crop').click();
+  if (x2 <= x1 || (!meter && y2 <= y1)) return $('crop').click();
   region = corners.flat();
   selecting = false;
-  if (tilted) showOutline();
+  if (meter) showOutline();
   else highlight(region, [1, 1]);
   $('status').textContent = 'Нажмите «Распознать».';
 };
 
 function showOutline() {
-  $('box').hidden = true;
-  $('outline').querySelector('polygon').setAttribute('points',
+  const outline = $('outline');
+  const [x, y] = corners[0];
+  const marker = outline.querySelector('circle');
+  marker.setAttribute('cx', 100 * x);
+  marker.setAttribute('cy', 100 * y);
+  outline.querySelector('polyline').setAttribute('points',
     corners.map(([x, y]) => (100 * x) + ',' + (100 * y)).join(' '));
-  $('outline').hidden = false;
+  outline.removeAttribute('hidden');
 }
 
-function showMeter(data) {
+function showMeter(data, count) {
   const select = document.createElement('select');
   select.setAttribute('aria-label', 'Кандидаты на показание');
   select.append(new Option('Выберите цифры', ''));
   data.candidates.forEach(digits => select.append(new Option(digits, digits)));
-  const input = edit('', tilted ? null : {box: data.box}, data.image_size, 'Цифры на счётчике');
-  if (tilted) input.addEventListener('focus', showOutline);
-  input.placeholder = 'Введите цифры вручную';
+  const input = edit('', null, data.image_size, 'Целые цифры на счётчике');
+  input.inputMode = 'numeric';
+  input.placeholder = 'Введите целые цифры';
   select.onchange = () => { input.value = select.value; };
-  const precision = document.createElement('select');
-  precision.setAttribute('aria-label', 'Число дробных цифр');
-  precision.append(new Option('Сколько дробных цифр?', ''));
-  for (const n of [0, 1, 2, 3, 4]) precision.append(new Option(String(n), String(n)));
   const form = document.createElement('div');
-  form.append(select, input, precision);
+  form.append(select, input);
   $('result').append(form);
-  if (tilted) showOutline();
-  else highlight(data.box, data.image_size);
+  showOutline();
   return () => {
     const digits = input.value.trim();
-    if (precision.value === '' || !/^\d{1,10}$/.test(digits) || digits.length <= Number(precision.value)) {
-      throw new Error('Проверьте цифры и укажите длину дробной части.');
+    if (!/^\d+$/.test(digits) || digits.length > count) {
+      throw new Error('Введите целые кубометры цифрами.');
     }
-    const n = Number(precision.value);
-    const value = n ? digits.slice(0, -n) + '.' + digits.slice(-n) : digits;
-    return {raw_digits: digits, current_reading: value.replace(/^0+(?=\d)/, ''), unit: 'м³'};
+    return {raw_digits: digits, current_reading: String(Number(digits)), unit: 'м³'};
   };
 }
 
@@ -262,7 +260,7 @@ function showTable(data) {
 
 $('upload').onsubmit = async event => {
   event.preventDefault();
-  if ($('kind').value === 'meter' && !region) {
+  if ($('kind').value === 'meter' && (!region || !$('meter-digits').reportValidity())) {
     $('status').textContent = 'Сначала выделите окошко с цифрами.';
     return;
   }
@@ -277,6 +275,8 @@ $('upload').onsubmit = async event => {
   try {
     const params = new URLSearchParams({kind});
     if (region) params.set('region', region.join(','));
+    const count = Number($('meter-digits').value);
+    if (kind === 'meter') params.set('digits', count);
     const response = await fetch('/api/ocr?' + params, {method: 'POST', body: file});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);
@@ -284,11 +284,11 @@ $('upload').onsubmit = async event => {
     photoUrl = URL.createObjectURL(file);
     $('image').src = photoUrl;
     $('box').hidden = true;
-  $('outline').hidden = true;
+    $('outline').setAttribute('hidden', '');
     $('crop').hidden = false;
     $('download').hidden = false;
     if (kind === 'meter') {
-      exportDraft = showMeter(data);
+      exportDraft = showMeter(data, count);
       $('review').hidden = false;
       $('status').textContent = data.candidates.length ? 'Сверьте цифры с окошком.' :
         'Не удалось прочитать цифры. Выделите окошко заново или введите показание.';
@@ -302,6 +302,7 @@ $('upload').onsubmit = async event => {
   } catch (error) {
     $('status').textContent = error.message;
     $('review').hidden = false;
+    if (kind === 'meter' && region) showOutline();
   } finally {
     $('submit').disabled = false;
     $('kind').disabled = false;
