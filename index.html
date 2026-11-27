@@ -47,10 +47,11 @@ td input { min-width: 85px; width: 100% }
   <section id="review" hidden>
     <div class="panel">
       <button id="crop" type="button" hidden>Выделить область</button>
-      <label id="meter-settings" hidden>Количество цифр целой части
+      <label id="meter-settings" hidden>Целые разряды, включая нули
+        <small>Отметьте центры первой и последней цифр до запятой. Красные цифры обычно идут после запятой. Например, у 00356 — 5 разрядов.</small>
         <input id="meter-digits" type="number" min="2" max="10" step="1" value="5" required>
       </label>
-      <div id="preview"><img id="image" alt="Загруженный документ"><div id="box" hidden></div><svg id="outline" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" hidden><polyline fill="none" stroke="#ffca61" stroke-width="3" vector-effect="non-scaling-stroke"></polyline><circle r="1" fill="#ffca61"></circle></svg></div>
+      <div id="preview"><img id="image" alt="Загруженный документ"><div id="box" hidden></div><svg id="outline" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" hidden><polyline fill="none" stroke="#ffca61" stroke-width="3" vector-effect="non-scaling-stroke"></polyline><circle id="line-start" r="0.65" fill="#ffca61"></circle><circle id="line-end" r="0.65" fill="#ffca61"></circle></svg></div>
     </div>
     <div class="panel">
       <h2>Черновик</h2>
@@ -135,25 +136,36 @@ $('image').onclick = event => {
 function showOutline() {
   const outline = $('outline');
   const [x, y] = corners[0];
-  const marker = outline.querySelector('circle');
+  const marker = $('line-start');
   marker.setAttribute('cx', 100 * x);
   marker.setAttribute('cy', 100 * y);
+  const end = $('line-end');
+  const [endX, endY] = corners[corners.length - 1];
+  end.setAttribute('cx', 100 * endX);
+  end.setAttribute('cy', 100 * endY);
   outline.querySelector('polyline').setAttribute('points',
     corners.map(([x, y]) => (100 * x) + ',' + (100 * y)).join(' '));
   outline.removeAttribute('hidden');
 }
 
 function showMeter(data, count) {
-  const select = document.createElement('select');
-  select.setAttribute('aria-label', 'Кандидаты на показание');
-  select.append(new Option('Выберите цифры', ''));
-  data.candidates.forEach(digits => select.append(new Option(digits, digits)));
   const input = edit('', null, data.image_size, 'Целые цифры на счётчике');
   input.inputMode = 'numeric';
   input.placeholder = 'Введите целые цифры';
-  select.onchange = () => { input.value = select.value; };
   const form = document.createElement('div');
-  form.append(select, input);
+  if (data.candidates.length) {
+    const options = document.createElement('p');
+    options.textContent = 'Варианты OCR: ';
+    data.candidates.forEach(digits => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = digits;
+      button.onclick = () => { input.value = digits; input.focus(); };
+      options.append(button, ' ');
+    });
+    form.append(options);
+  }
+  form.append(input);
   $('result').append(form);
   showOutline();
   return () => {
@@ -290,8 +302,8 @@ $('upload').onsubmit = async event => {
     if (kind === 'meter') {
       exportDraft = showMeter(data, count);
       $('review').hidden = false;
-      $('status').textContent = data.candidates.length ? 'Сверьте цифры с окошком.' :
-        'Не удалось прочитать цифры. Выделите окошко заново или введите показание.';
+      $('status').textContent = data.candidates.length ? 'Выберите верный вариант или введите цифры вручную.' :
+        'Нет кандидатов. Проверьте, что линия заканчивается до дробных цифр и число разрядов включает ведущие нули.';
       return;
     }
     exportDraft = kind === 'table' ? showTable(data) : showReceipt(data);
