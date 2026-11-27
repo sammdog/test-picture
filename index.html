@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Распознавание документов</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; background: #111720; color: #edf2fa; font: 16px system-ui, sans-serif }
+main { max-width: 1120px; margin: auto; padding: 28px }
+a { color: #8ac8ff }
+form, .panel { background: #1c2634; border-radius: 12px; padding: 18px }
+form { display: flex; flex-wrap: wrap; align-items: end; gap: 16px }
+label { display: grid; gap: 6px }
+button, select, input { font: inherit; max-width: 100% }
+button, select, input:not([type=file]) { border: 1px solid #526783; border-radius: 6px; background: #111720; color: inherit; padding: 7px }
+button { cursor: pointer }
+button:disabled { opacity: .5; cursor: default }
+#review { display: grid; grid-template-columns: 1fr 1fr; gap: 16px }
+#review[hidden] { display: none }
+.panel { min-width: 0; overflow: auto }
+#preview { position: relative }
+img { width: 100%; display: block }
+#box { position: absolute; border: 3px solid #ffca61; pointer-events: none }
+table { border-collapse: collapse; width: 100%; margin-bottom: 12px }
+td, th { padding: 5px; border: 1px solid #526783; text-align: left }
+td input { min-width: 85px; width: 100% }
+@media (max-width: 760px) { #review { grid-template-columns: 1fr } }
+</style>
+<main>
+  <h1>Распознавание документов</h1>
+  <form id="upload">
+    <label>Документ
+      <select id="kind">
+        <option value="table">Скриншот таблицы</option>
+        <option value="receipt">Фото квитанции</option>
+      </select>
+    </label>
+    <label>Изображение
+      <input id="photo" type="file" accept="image/png,image/jpeg,image/webp" required>
+    </label>
+    <button id="submit">Распознать</button>
+  </form>
+  <p id="status" role="status"></p>
+  <section id="review" hidden>
+    <div class="panel">
+      <div id="preview"><img id="image" alt="Загруженный документ"><div id="box" hidden></div></div>
+    </div>
+    <div class="panel">
+      <h2>Черновик</h2>
+      <div id="result"></div>
+      <button id="download" type="button">Скачать JSON</button>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const fields = {
+  period: 'Период', postal_code: 'Индекс отделения', meter_id: 'Прибор',
+  resource: 'Ресурс', unit: 'Единица', previous_reading: 'Предыдущее показание',
+  current_reading: 'Текущее показание', consumption: 'Расход',
+  rate_rub: 'Тариф', cost_rub: 'Стоимость'
+};
+const receiptKeys = {period: 'period', resource: 'resource', consumption: 'volume', rate_rub: 'tariff', cost_rub: 'total'};
+let exportDraft;
+let photoUrl;
+
+function highlight(box, size) {
+  $('box').hidden = !box;
+  if (!box) return;
+  const [x, y, right, bottom] = box;
+  Object.assign($('box').style, {
+    left: 100 * x / size[0] + '%', top: 100 * y / size[1] + '%',
+    width: 100 * (right - x) / size[0] + '%', height: 100 * (bottom - y) / size[1] + '%'
+  });
+}
+
+function edit(value, candidate, size, name) {
+  const input = document.createElement('input');
+  input.value = value;
+  input.setAttribute('aria-label', name);
+  input.addEventListener('focus', () => highlight(candidate?.box, size));
+  return input;
+}
+
+function showReceipt(data) {
+  const table = document.createElement('table');
+  const inputs = Object.entries(receiptKeys).map(([key, source]) => {
+    const candidates = data.fields[source] || [];
+    const candidate = candidates.length === 1 ? candidates[0] : null;
+    const row = table.insertRow();
+    row.insertCell().textContent = fields[key];
+    const cell = row.insertCell();
+    const input = edit(candidate?.value || '', candidate, data.image_size, fields[key]);
+    cell.append(input);
+    if (candidates.length > 1) {
+      const select = document.createElement('select');
+      select.setAttribute('aria-label', 'Кандидаты: ' + fields[key]);
+      select.append(new Option('Выберите значение', ''));
+      candidates.forEach((item, index) => select.append(new Option(item.value, index)));
+      select.onchange = () => {
+        const chosen = select.value === '' ? null : candidates[Number(select.value)];
+        input.value = chosen?.value || '';
+        highlight(chosen?.box, data.image_size);
+      };
+      cell.append(select);
+    }
+    return [key, input];
+  });
+  $('result').append(table);
+  return () => Object.fromEntries(inputs.map(([key, input]) => [key, input.value]));
+}
+
+function showTable(data) {
+  const table = document.createElement('table');
+  const width = Math.max(0, ...data.rows.map(row => row.length));
+  const header = table.insertRow();
+  const mapping = Array.from({length: width}, (_, index) => {
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', 'Поле для колонки ' + (index + 1));
+    select.append(new Option('Не импортировать', ''));
+    Object.entries(fields).forEach(([key, label]) => select.append(new Option(label, key)));
+    header.insertCell().append(select);
+    return select;
+  });
+  const inputs = data.rows.map((source, index) => {
+    const row = table.insertRow();
+    return mapping.map((_, column) => {
+      const candidate = source[column];
+      const input = edit(candidate?.text || '', candidate, data.image_size, `Строка ${index + 1}, колонка ${column + 1}`);
+      row.insertCell().append(input);
+      return input;
+    });
+  });
+  const label = document.createElement('label');
+  const skip = document.createElement('input');
+  skip.type = 'checkbox';
+  skip.checked = true;
+  label.style.display = 'block';
+  label.append(skip, ' Первая строка содержит заголовки');
+  $('result').append(label, table);
+  return () => {
+    const keys = mapping.map(select => select.value).filter(Boolean);
+    if (!keys.length) throw new Error('Выберите поле хотя бы для одной колонки.');
+    if (new Set(keys).size !== keys.length) throw new Error('Назначьте каждое поле одной колонке.');
+    const rows = inputs.slice(skip.checked ? 1 : 0);
+    if (!rows.length) throw new Error('В таблице нет строк для выгрузки.');
+    return rows.map(row => Object.fromEntries(mapping.flatMap((select, index) =>
+      select.value ? [[select.value, row[index].value]] : []
+    )));
+  };
+}
+
+$('upload').onsubmit = async event => {
+  event.preventDefault();
+  $('review').hidden = true;
+  $('result').replaceChildren();
+  $('submit').disabled = true;
+  $('status').textContent = 'Распознаём изображение…';
+  const file = $('photo').files[0];
+  const kind = $('kind').value;
+  try {
+    const response = await fetch('/api/ocr?kind=' + kind, {method: 'POST', body: file});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error);
+    if (photoUrl) URL.revokeObjectURL(photoUrl);
+    photoUrl = URL.createObjectURL(file);
+    $('image').src = photoUrl;
+    $('box').hidden = true;
+    exportDraft = kind === 'table' ? showTable(data) : showReceipt(data);
+    $('review').hidden = false;
+    $('status').textContent = !data.words.length ? 'Текст не найден.' :
+      data.layout === 'candidate_rows' ? 'Сетка не определена. Проверьте расположение всех ячеек.' :
+      'Проверьте распознанные значения перед выгрузкой.';
+  } catch (error) {
+    $('status').textContent = error.message;
+  } finally {
+    $('submit').disabled = false;
+  }
+};
+
+$('download').onclick = () => {
+  try {
+    const blob = new Blob([JSON.stringify(exportDraft(), null, 2)], {type: 'application/json'});
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'ocr-draft.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  } catch (error) {
+    $('status').textContent = error.message;
+  }
+};
+</script>
+</html>

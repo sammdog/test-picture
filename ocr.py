@@ -1,0 +1,181 @@
+"""Local OCR for table screenshots and printed utility receipts."""
+
+import argparse
+import csv
+import io
+import json
+import re
+import subprocess
+from pathlib import Path
+from statistics import median
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+
+RECEIPT_FIELDS = {
+    "period": r"(?:расч[её]тный\s+период|период)",
+    "resource": r"ресурс",
+    "volume": r"(?:объ[её]м|расход)",
+    "tariff": r"тариф",
+    "total": r"(?:итого\s+к\s+оплате|всего\s+к\s+оплате|к\s+оплате|итого)",
+}
+NUMBER = re.compile(r"(?<![\d.,-])[-−]?\d+(?:[ \u00a0\u202f]\d{3})*(?:[,.]\d+)?(?![\d.,])")
+
+
+def load_image(path):
+    with Image.open(path) as image:
+        if image.format not in {"PNG", "JPEG", "WEBP"}:
+            raise ValueError("Use PNG, JPEG or WebP.")
+        oriented = ImageOps.exif_transpose(image).convert("RGB")
+        return cv2.cvtColor(np.array(oriented), cv2.COLOR_RGB2GRAY)
+
+
+def prepare(image, kind):
+    # Keep the original coordinate system for the preview.
+    if kind == "receipt":
+        background = cv2.GaussianBlur(image, (0, 0), 21)
+        image = cv2.divide(image, np.maximum(background, 1), scale=245)
+    return image
+
+
+def read_words(image, tessdata_dir):
+    ok, encoded = cv2.imencode(".png", image)
+    if not ok:
+        raise ValueError("Unable to encode image.")
+    command = ["tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm", "11"]
+    if tessdata_dir:
+        command += ["--tessdata-dir", str(tessdata_dir)]
+    result = subprocess.run(
+        command + ["-c", "tessedit_create_tsv=1"], input=encoded.tobytes(), capture_output=True, timeout=45
+    )
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors="replace").strip())
+    words = []
+    for row in csv.DictReader(io.StringIO(result.stdout.decode("utf-8")), delimiter="\t"):
+        if row["level"] != "5" or not row["text"].strip():
+            continue
+        x, y, width, height = (
+            int(row[key]) for key in ("left", "top", "width", "height")
+        )
+        words.append({
+            "text": row["text"], "box": [x, y, x + width, y + height],
+            "confidence": float(row["conf"]) / 100,
+        })
+    return words
+
+
+def center_y(word):
+    return (word["box"][1] + word["box"][3]) / 2
+
+
+def group_rows(words):
+    if not words:
+        return []
+    tolerance = median(word["box"][3] - word["box"][1] for word in words) * 0.60
+    rows = []
+    for word in sorted(words, key=center_y):
+        if not rows or abs(center_y(word) - median(map(center_y, rows[-1]))) > tolerance:
+            rows.append([])
+        rows[-1].append(word)
+    return [sorted(row, key=lambda word: word["box"][0]) for row in rows]
+
+
+def join_words(words):
+    return {
+        "text": " ".join(word["text"] for word in words),
+        "box": [min(w["box"][0] for w in words), min(w["box"][1] for w in words),
+                max(w["box"][2] for w in words), max(w["box"][3] for w in words)],
+        "confidence": round(min(word["confidence"] for word in words), 3),
+    }
+
+
+def vertical_separators(image):
+    height, width = image.shape
+    ink = cv2.adaptiveThreshold(
+        image, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 12
+    )
+    vertical = cv2.morphologyEx(
+        ink, cv2.MORPH_OPEN, np.ones((max(12, height // 12), 1), dtype=np.uint8)
+    )
+    positions = np.flatnonzero(np.count_nonzero(vertical, axis=0) >= height * 0.22)
+    runs = np.split(positions, np.where(np.diff(positions) > 2)[0] + 1)
+    return [int(np.median(run)) for run in runs if len(run) and 0 < run[0] < width - 1]
+
+
+def extract_table(image, rows):
+    boundaries = vertical_separators(image)
+    if len(boundaries) >= 3:
+        cells = []
+        for row in rows:
+            columns = [[] for _ in range(len(boundaries) - 1)]
+            for word in row:
+                x = (word["box"][0] + word["box"][2]) / 2
+                index = int(np.searchsorted(boundaries, x)) - 1
+                if 0 <= index < len(columns):
+                    columns[index].append(word)
+            if any(columns):
+                cells.append([join_words(column) if column else None for column in columns])
+        if cells:
+            return {"layout": "grid", "rows": cells}
+    # Keep variable-width rows as candidates when no grid can be established.
+    cells = []
+    for row in rows:
+        threshold = max(12, median(w["box"][3] - w["box"][1] for w in row) * 0.85)
+        groups = [[row[0]]]
+        for previous, word in zip(row, row[1:]):
+            if word["box"][0] - previous["box"][2] > threshold:
+                groups.append([])
+            groups[-1].append(word)
+        cells.append([join_words(group) for group in groups])
+    return {"layout": "candidate_rows", "rows": cells}
+
+
+def extract_receipt(rows):
+    fields = {}
+    for row in rows:
+        line = join_words(row)
+        for field, label in RECEIPT_FIELDS.items():
+            match = re.fullmatch(rf"\s*{label}\s*[:=]?\s+(.+)", line["text"], re.I)
+            if not match:
+                continue
+            raw = match[1].strip()
+            if field in {"volume", "tariff", "total"}:
+                amounts = list(NUMBER.finditer(raw))
+                if len(amounts) != 1 or raw[:amounts[0].start()].strip():
+                    continue
+                raw = re.sub(r"\s+", "", amounts[0][0]).replace(",", ".").replace("−", "-")
+            fields.setdefault(field, []).append({**line, "value": raw})
+    return fields
+
+
+def recognize(path, kind, tessdata_dir=None):
+    image = load_image(path)
+    words = read_words(prepare(image, kind), tessdata_dir)
+    rows = group_rows(words)
+    output = {
+        "kind": kind, "image_size": [image.shape[1], image.shape[0]],
+        "requires_review": True, "words": words,
+    }
+    if kind == "table":
+        output.update(extract_table(image, rows))
+    else:
+        output["fields"] = extract_receipt(rows)
+    return output
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kind", choices=["table", "receipt"])
+    parser.add_argument("image", type=Path)
+    parser.add_argument("--tessdata-dir", type=Path)
+    args = parser.parse_args()
+    try:
+        result = recognize(args.image, args.kind, args.tessdata_dir)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        parser.exit(1, f"{error}\n")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
