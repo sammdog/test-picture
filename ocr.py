@@ -13,6 +13,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
+from meter_model import classify_row
+
 RECEIPT_FIELDS = {
     "period": r"(?:расч[её]тный\s+период|период)",
     "resource": r"ресурс",
@@ -32,12 +34,13 @@ PERIOD_BEFORE_LABEL = re.compile(
 )
 
 
-def load_image(path):
+def load_image(path, color=False):
     with Image.open(path) as image:
         if image.format not in {"PNG", "JPEG", "WEBP"}:
             raise ValueError("Use PNG, JPEG or WebP.")
         oriented = ImageOps.exif_transpose(image).convert("RGB")
-        return cv2.cvtColor(np.array(oriented), cv2.COLOR_RGB2GRAY)
+        pixels = np.array(oriented)
+        return cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR if color else cv2.COLOR_RGB2GRAY)
 
 
 def prepare(image, kind):
@@ -249,87 +252,29 @@ def meter_display(image, region):
     return display, list(map(int, [left, top, right, bottom]))
 
 
-def isolate_meter_digits(image, first, last, digits):
-    # The endpoints are often clicked at the edges of the outer wheels.
-    # Sample an inset row and leave white space where the wheel borders were.
-    step = (last - first) / (digits - 1)
-    normal = np.float32([-step[1], step[0]])
-    inset = step * 0.35
-    offset = normal * 0.12
-    side = step * 0.37
-    half_height = normal * 0.48
-    target = np.float32([[0, 0], [49, 0], [49, 89], [0, 89]])
-    cells = []
-    for center in np.linspace(first + inset + offset, last - inset + offset, digits):
-        box = np.float32([
-            center - side - half_height, center + side - half_height,
-            center + side + half_height, center - side + half_height,
-        ])
-        transform = cv2.getPerspectiveTransform(box, target)
-        cell = cv2.warpPerspective(image, transform, (50, 90), borderValue=255)
-        cell = cv2.normalize(cell, None, 0, 255, cv2.NORM_MINMAX)
-        cells.append(cv2.copyMakeBorder(cell, 0, 0, 6, 6, cv2.BORDER_CONSTANT, value=255))
-    return np.hstack(cells)
-
-
-def read_meter_line(image, region, digits, tessdata_dir):
+def read_meter_line(image, region, digits):
     if region is None or len(region) != 4 or not 2 <= digits <= 10:
         raise ValueError("Отметьте первый и последний целые разряды.")
     if not all(0 <= value <= 1 for value in region):
         raise ValueError("Точки должны быть внутри изображения.")
-    height, width = image.shape
+    height, width = image.shape[:2]
     first, last = np.float32(region).reshape(2, 2)
     first *= [width - 1, height - 1]
     last *= [width - 1, height - 1]
     first = np.rint(first)
     last = np.rint(last)
-    step = (last - first) / (digits - 1)
-    if step[0] <= 0 or np.linalg.norm(last - first) < 16:
+    if last[0] <= first[0] or np.linalg.norm(last - first) < 16:
         raise ValueError("Отметьте цифры слева направо.")
-    normal = np.float32([-step[1], step[0]])
-    isolated = isolate_meter_digits(image, first, last, digits)
-    candidates = [value for value in extract_meter(isolated, tessdata_dir) if len(value) == digits]
-    # Try a narrow strip as well as wider strips for tall or offset glyphs.
-    for margin, half_height, shift, digit_width, out_height in (
-        (0.46, 0.65, 0, 80, 120), (0.46, 0.82, 0, 80, 120), (0.43, 0.48, 0.15, 64, 100)
-    ):
-        offset = normal * half_height
-        center = normal * shift
-        start = first - step * margin + center
-        end = last + step * margin + center
-        corners = np.float32([start - offset, end - offset, end + offset, start + offset])
-        out_width = digits * digit_width
-        target = np.float32([[0, 0], [out_width - 1, 0],
-                             [out_width - 1, out_height - 1], [0, out_height - 1]])
-        transform = cv2.getPerspectiveTransform(corners, target)
-        display = cv2.warpPerspective(image, transform, (out_width, out_height),
-                                      flags=cv2.INTER_LINEAR if shift else cv2.INTER_CUBIC, borderValue=255)
-        for value in extract_meter(display, tessdata_dir):
-            if len(value) == digits and value not in candidates:
-                candidates.append(value)
-    # A narrow mask removes uneven lighting and some of the wheel edges.
-    start = first - step * 0.1
-    end = last - step * 0.05
-    offset = normal * 0.4
-    corners = np.float32([start - offset, end - offset, end + offset, start + offset])
-    out_width = 80 * digits
-    target = np.float32([[0, 0], [out_width - 1, 0], [out_width - 1, 117], [0, 117]])
-    transform = cv2.getPerspectiveTransform(corners, target)
-    display = cv2.warpPerspective(image, transform, (out_width, 118), borderValue=255)
-    mask = cv2.adaptiveThreshold(display, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                 cv2.THRESH_BINARY, 47, 11)
-    compact = read_meter_digits(mask, tessdata_dir, mode="8", padding=15)
-    if len(compact) == digits and compact not in candidates:
-        candidates.append(compact)
-    return candidates
+    return [classify_row(image, first, last, digits)]
 
 
 def recognize(path, kind, tessdata_dir=None, region=None, meter_digits=None):
-    image = load_image(path)
-    height, width = image.shape
+    line_mode = kind == "meter" and meter_digits is not None
+    image = load_image(path, color=line_mode)
+    height, width = image.shape[:2]
     output = {"kind": kind, "image_size": [width, height], "requires_review": True}
-    if kind == "meter" and meter_digits is not None:
-        return {**output, "candidates": read_meter_line(image, region, meter_digits, tessdata_dir)}
+    if line_mode:
+        return {**output, "candidates": read_meter_line(image, region, meter_digits)}
     if kind == "meter":
         display, box = meter_display(image, region)
         return {**output, "box": box, "candidates": extract_meter(display, tessdata_dir)}
