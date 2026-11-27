@@ -53,14 +53,14 @@ def wheel_features(cells):
     return np.float32(features)
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=2)
 def load_weights(filename):
     with np.load(Path(__file__).with_name(filename)) as data:
         return tuple(data[key] for key in data.files)
 
 
-def alignment_features(image, first, last):
-    step = (last - first) / 4
+def alignment_features(image, first, last, digits):
+    step = (last - first) / (digits - 1)
     normal = np.float32([-step[1], step[0]])
     start = first - step * 1.05
     end = last + step * 1.05
@@ -77,11 +77,11 @@ def alignment_features(image, first, last):
     return np.concatenate((normalized.ravel(), detail.ravel())) * np.float32(0.055)
 
 
-def refine_line(image, first, last, weights):
-    step = (last - first) / 4
+def refine_line(image, first, last, digits, weights):
+    step = (last - first) / (digits - 1)
     normal = np.float32([-step[1], step[0]])
     w1, b1, w2, b2, w3, b3 = weights
-    features = alignment_features(image, first, last)
+    features = alignment_features(image, first, last, digits)
     hidden = np.maximum(features @ w1 + b1, 0)
     hidden = np.maximum(hidden @ w2 + b2, 0)
     shifts = (hidden @ w3 + b3).reshape(2, 2)
@@ -103,15 +103,24 @@ def score_row(image, first, last, digits):
 
 def classify_row(image, first, last, digits):
     direct, margin = score_row(image, first, last, digits)
-    if digits != 5:
+    if digits not in {4, 5}:
         return direct
     aligned = []
-    for filename in ("meter_alignment.npz", "meter_alignment_original.npz"):
-        start, end = refine_line(image, first, last, load_weights(filename))
-        if end[0] > start[0]:
-            aligned.append(score_row(image, start, end, digits))
-    if aligned:
-        reading, confidence = max(aligned, key=lambda result: result[1])
-        if confidence >= margin + 1.1:
+    weights = load_weights("meter_alignment.npz")
+    step = (last - first) / (digits - 1)
+    normal = np.float32([-step[1], step[0]])
+    nearby_lines = (
+        step * x + normal * y
+        for x, y in product((-0.075, 0, 0.075), repeat=2)
+    )
+    # Average the geometrical corrections so a one-pixel shift does not
+    # move the final crop abruptly to a different wheel.
+    start, end = np.mean([
+        refine_line(image, first + delta, last + delta, digits, weights)
+        for delta in nearby_lines
+    ], axis=0)
+    if end[0] > start[0]:
+        reading, confidence = score_row(image, start, end, digits)
+        if confidence >= margin:
             return reading
     return direct
