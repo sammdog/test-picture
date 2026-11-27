@@ -47,8 +47,11 @@ td input { min-width: 85px; width: 100% }
   <section id="review" hidden>
     <div class="panel">
       <button id="crop" type="button" hidden>Выделить область</button>
+      <div id="meter-mode" hidden>
+        <button id="line-mode" type="button">Отметить два конца</button>
+      </div>
       <label id="meter-settings" hidden>Целые разряды, включая нули
-        <small>Отметьте центры первой и последней цифр до запятой. Красные цифры обычно идут после запятой. Например, у 00356 — 5 разрядов.</small>
+        <small>Например, у 00356 — 5 разрядов.</small>
         <input id="meter-digits" type="number" min="2" max="10" step="1" value="5" required>
       </label>
       <div id="preview"><img id="image" alt="Загруженный документ"><div id="box" hidden></div><svg id="outline" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" hidden><polyline fill="none" stroke="#ffca61" stroke-width="3" vector-effect="non-scaling-stroke"></polyline><circle id="line-start" r="0.65" fill="#ffca61"></circle><circle id="line-end" r="0.65" fill="#ffca61"></circle></svg></div>
@@ -74,6 +77,7 @@ let photoUrl;
 let corners = [];
 let region = null;
 let selecting = false;
+let manualLine = false;
 
 
 function resetPreview() {
@@ -94,13 +98,25 @@ function resetPreview() {
   $('review').hidden = false;
   $('crop').hidden = false;
   $('meter-settings').hidden = $('kind').value !== 'meter';
-  $('crop').textContent = $('kind').value === 'meter' ? 'Отметить линию цифр' : 'Выделить область';
+  $('meter-mode').hidden = $('kind').value !== 'meter';
+  manualLine = false;
+  $('crop').textContent = $('kind').value === 'meter' ? 'Отметить ряд цифр' : 'Выделить область';
   if ($('kind').value === 'meter') $('crop').click();
 }
 
 $('photo').onchange = resetPreview;
 $('kind').onchange = resetPreview;
-$('crop').onclick = () => {
+$('meter-digits').onchange = () => {
+  if (!manualLine && ![4, 5].includes(Number($('meter-digits').value))) {
+    startSelection(true);
+  }
+};
+$('crop').onclick = () => startSelection(false);
+$('line-mode').onclick = () => startSelection(true);
+
+function startSelection(useLine) {
+  const digits = Number($('meter-digits').value);
+  manualLine = useLine || ![4, 5].includes(digits);
   corners = [];
   region = null;
   selecting = true;
@@ -109,15 +125,23 @@ $('crop').onclick = () => {
   $('download').hidden = true;
   $('result').replaceChildren();
   $('status').textContent = $('kind').value === 'meter' ?
-    'Нажмите на центр первой цифры целой части.' :
+    (manualLine ? 'Нажмите на центр первой цифры целой части.' :
+      'Нажмите примерно на середину ряда целых цифр.') :
     'Нажмите на верхний левый угол нужной области.';
-};
+}
 
 $('image').onclick = event => {
   if (!selecting) return;
   const meter = $('kind').value === 'meter';
   const rect = $('image').getBoundingClientRect();
   corners.push([(event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height]);
+  if (meter && !manualLine) {
+    region = corners[0];
+    selecting = false;
+    showOutline();
+    $('upload').requestSubmit();
+    return;
+  }
   if (corners.length === 1) {
     if (meter) showOutline();
     $('status').textContent = meter ? 'Нажмите на центр последней цифры перед дробной частью.' :
@@ -125,7 +149,7 @@ $('image').onclick = event => {
     return;
   }
   const [[x1, y1], [x2, y2]] = corners;
-  if (x2 <= x1 || (!meter && y2 <= y1)) return $('crop').click();
+  if (x2 <= x1 || (!meter && y2 <= y1)) return startSelection(manualLine);
   region = corners.flat();
   selecting = false;
   if (meter) showOutline();

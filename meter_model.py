@@ -53,10 +53,45 @@ def wheel_features(cells):
     return np.float32(features)
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=3)
 def load_weights(filename):
     with np.load(Path(__file__).with_name(filename)) as data:
         return tuple(data[key] for key in data.files)
+
+
+def locate_row(image, point, digits):
+    """Estimate the whole-wheel endpoints and recenter the crop on the row."""
+    for _ in range(3):
+        points = estimate_row(image, point, digits)
+        # Damping prevents the estimated midpoint from oscillating on either
+        # side of a row when the crop moves by a fraction of a wheel.
+        point = (point + points.mean(axis=0)) * 0.5
+    return estimate_row(image, point, digits)
+
+
+def estimate_row(image, point, digits):
+    radius = min(image.shape[:2]) * 0.48
+    x, y = point
+    source = np.float32([
+        [x - radius, y - radius], [x + radius, y - radius],
+        [x + radius, y + radius], [x - radius, y + radius],
+    ])
+    target = np.float32([[0, 0], [63, 0], [63, 39], [0, 39]])
+    transform = cv2.getPerspectiveTransform(source, target)
+    crop = cv2.warpPerspective(image, transform, (64, 40),
+                               borderMode=cv2.BORDER_REPLICATE)
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    normalized = (gray - gray.mean()) / (gray.std() + 1)
+    detail = normalized - cv2.GaussianBlur(normalized, (0, 0), 1)
+    detail /= detail.std() + 0.05
+    pixels = cv2.resize(normalized, (40, 26), interpolation=cv2.INTER_AREA)
+    edges = cv2.resize(detail, (40, 26), interpolation=cv2.INTER_AREA)
+    features = np.float32(np.r_[pixels.ravel() * 0.055, edges.ravel() * 0.044,
+                                (digits - 5) * 0.3])
+    w1, b1, w2, b2, w3, b3 = load_weights("meter_tap.npz")
+    hidden = np.maximum(features @ w1 + b1, 0)
+    hidden = np.maximum(hidden @ w2 + b2, 0)
+    return point + (hidden @ w3 + b3).reshape(2, 2) * radius
 
 
 def alignment_features(image, first, last, digits):

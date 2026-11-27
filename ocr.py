@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from meter_model import classify_row
+from meter_model import classify_row, locate_row
 
 RECEIPT_FIELDS = {
     "period": r"(?:расч[её]тный\s+период|период)",
@@ -253,18 +253,30 @@ def meter_display(image, region):
 
 
 def read_meter_line(image, region, digits):
-    if region is None or len(region) != 4 or not 2 <= digits <= 10:
+    if region is None or len(region) not in {2, 4} or not 2 <= digits <= 10:
         raise ValueError("Отметьте первый и последний целые разряды.")
     if not all(0 <= value <= 1 for value in region):
         raise ValueError("Точки должны быть внутри изображения.")
     height, width = image.shape[:2]
-    first, last = np.float32(region).reshape(2, 2)
-    first *= [width - 1, height - 1]
-    last *= [width - 1, height - 1]
+    scale = np.float32([width - 1, height - 1])
+    points = np.float32(region).reshape(-1, 2) * scale
+    if len(points) == 1:
+        if digits not in {4, 5}:
+            raise ValueError("Для этого числа разрядов отметьте два конца ряда.")
+        first, last = locate_row(image, points[0], digits)
+    else:
+        first, last = points
+        if digits in {4, 5} and last[0] > first[0]:
+            located = locate_row(image, points.mean(axis=0), digits)
+            pitch = np.linalg.norm(last - first) / (digits - 1)
+            # A nearby window can correct independent errors in both taps.
+            if (located[1, 0] > located[0, 0]
+                    and np.all(np.linalg.norm(located - points, axis=1) <= pitch)):
+                first, last = located
     if last[0] <= first[0] or np.linalg.norm(last - first) < 16:
-        raise ValueError("Отметьте цифры слева направо.")
+        raise ValueError("Отметьте первый и последний целые разряды слева направо.")
     reading, points = classify_row(image, first, last, digits)
-    line = np.clip(np.array(points) / [width - 1, height - 1], 0, 1).tolist()
+    line = np.clip(np.array(points) / scale, 0, 1).tolist()
     return {"candidates": [reading], "line": line}
 
 
