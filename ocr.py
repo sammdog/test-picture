@@ -18,7 +18,7 @@ RECEIPT_FIELDS = {
     "resource": r"ресурс",
     "volume": r"(?:объ[её]м|расход)",
     "tariff": r"тариф",
-    "total": r"(?:итого\s+к\s+оплате|всего\s+к\s+оплате|к\s+оплате|итого)",
+    "total": r"(?:итого\s+к\s+оплате|всего\s+к\s+оплате|сумма\s+к\s+оплате|к\s+оплате|итого)",
 }
 NUMBER = re.compile(r"(?<![\d.,-])[-−]?\d+(?:[ \u00a0\u202f]\d{3})*(?:[,.]\d+)?(?![\d.,])")
 
@@ -52,7 +52,7 @@ def read_words(image, tessdata_dir):
     if result.returncode:
         raise ValueError(result.stderr.decode(errors="replace").strip())
     words = []
-    for row in csv.DictReader(io.StringIO(result.stdout.decode("utf-8")), delimiter="\t"):
+    for row in csv.DictReader(io.StringIO(result.stdout.decode("utf-8")), delimiter="\t", quoting=csv.QUOTE_NONE):
         if row["level"] != "5" or not row["text"].strip():
             continue
         x, y, width, height = (
@@ -149,18 +149,67 @@ def extract_receipt(rows):
     return fields
 
 
-def recognize(path, kind, tessdata_dir=None):
+def extract_meter(image, box, tessdata_dir):
+    left, top, right, bottom = box
+    display = image[top:bottom, left:right]
+    scale = min(4, max(1, 90 / display.shape[0]), 1600 / display.shape[1])
+    display = cv2.resize(display, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    _, binary = cv2.threshold(display, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    command = ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7",
+               "-c", "tessedit_char_whitelist=0123456789"]
+    if tessdata_dir:
+        command += ["--tessdata-dir", str(tessdata_dir)]
+    candidates = []
+    # OCR expects dark glyphs on a light background. Some odometers invert them.
+    border = np.concatenate((binary[0], binary[-1], binary[:, 0], binary[:, -1]))
+    if np.median(border) == 0:
+        binary = cv2.bitwise_not(binary)
+    for variant in (display, binary):
+        region = cv2.copyMakeBorder(variant, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
+        _, encoded = cv2.imencode(".png", region)
+        result = subprocess.run(command, input=encoded.tobytes(), capture_output=True, timeout=15)
+        if result.returncode:
+            raise ValueError(result.stderr.decode(errors="replace").strip())
+        digits = re.sub(r"\s+", "", result.stdout.decode())
+        if re.fullmatch(r"[0-9]{3,10}", digits) and digits not in candidates:
+            candidates.append(digits)
+    return candidates
+
+
+def pixel_box(region, width, height):
+    if region is None or len(region) != 4:
+        raise ValueError("Выделите область на изображении.")
+    x1, y1, x2, y2 = region
+    if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
+        raise ValueError("Некорректная область.")
+    box = [round(x1 * width), round(y1 * height), round(x2 * width), round(y2 * height)]
+    if box[2] - box[0] < 16 or box[3] - box[1] < 8:
+        raise ValueError("Область слишком мала.")
+    return box
+
+
+def recognize(path, kind, tessdata_dir=None, region=None):
     image = load_image(path)
+    height, width = image.shape
+    output = {"kind": kind, "image_size": [width, height], "requires_review": True}
+    box = pixel_box(region, width, height) if region is not None or kind == "meter" else None
+    if kind == "meter":
+        return {**output, "box": box, "candidates": extract_meter(image, box, tessdata_dir)}
+    left, top = (0, 0) if box is None else box[:2]
+    if box:
+        image = image[top:box[3], left:box[2]]
     words = read_words(prepare(image, kind), tessdata_dir)
     rows = group_rows(words)
-    output = {
-        "kind": kind, "image_size": [image.shape[1], image.shape[0]],
-        "requires_review": True, "words": words,
-    }
+    output["words"] = words
     if kind == "table":
         output.update(extract_table(image, rows))
+        extracted = [cell for row in output["rows"] for cell in row if cell is not None]
     else:
         output["fields"] = extract_receipt(rows)
+        extracted = [candidate for group in output["fields"].values() for candidate in group]
+    for item in words + extracted:
+        x1, y1, x2, y2 = item["box"]
+        item["box"] = [x1 + left, y1 + top, x2 + left, y2 + top]
     return output
 
 

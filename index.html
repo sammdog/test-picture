@@ -32,6 +32,7 @@ td input { min-width: 85px; width: 100% }
     <label>Документ
       <select id="kind">
         <option value="table">Скриншот таблицы</option>
+        <option value="meter">Фото водосчётчика</option>
         <option value="receipt">Фото квитанции</option>
       </select>
     </label>
@@ -43,6 +44,7 @@ td input { min-width: 85px; width: 100% }
   <p id="status" role="status"></p>
   <section id="review" hidden>
     <div class="panel">
+      <button id="crop" type="button" hidden>Выделить область</button>
       <div id="preview"><img id="image" alt="Загруженный документ"><div id="box" hidden></div></div>
     </div>
     <div class="panel">
@@ -63,6 +65,83 @@ const fields = {
 const receiptKeys = {period: 'period', resource: 'resource', consumption: 'volume', rate_rub: 'tariff', cost_rub: 'total'};
 let exportDraft;
 let photoUrl;
+let corners = [];
+let region = null;
+let selecting = false;
+
+function resetPreview() {
+  $('review').hidden = true;
+  $('result').replaceChildren();
+  $('download').hidden = true;
+  $('box').hidden = true;
+  $('status').textContent = '';
+  region = null;
+  corners = [];
+  selecting = false;
+  const file = $('photo').files[0];
+  if (!file) return;
+  if (photoUrl) URL.revokeObjectURL(photoUrl);
+  photoUrl = URL.createObjectURL(file);
+  $('image').src = photoUrl;
+  $('review').hidden = false;
+  $('crop').hidden = false;
+  if ($('kind').value === 'meter') $('crop').click();
+}
+
+$('photo').onchange = resetPreview;
+$('kind').onchange = resetPreview;
+$('crop').onclick = () => {
+  corners = [];
+  region = null;
+  selecting = true;
+  $('box').hidden = true;
+  $('download').hidden = true;
+  $('result').replaceChildren();
+  $('status').textContent = 'Нажмите на верхний левый и нижний правый углы нужной области.';
+};
+
+$('image').onclick = event => {
+  if (!selecting) return;
+  const rect = $('image').getBoundingClientRect();
+  corners.push([(event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height]);
+  if (corners.length < 2) {
+    $('status').textContent = 'Теперь нажмите на нижний правый угол.';
+    return;
+  }
+  const [[x1, y1], [x2, y2]] = corners;
+  if (x2 <= x1 || y2 <= y1) return $('crop').click();
+  region = [x1, y1, x2, y2];
+  selecting = false;
+  highlight(region, [1, 1]);
+  $('status').textContent = 'Нажмите «Распознать».';
+};
+
+function showMeter(data) {
+  const select = document.createElement('select');
+  select.setAttribute('aria-label', 'Кандидаты на показание');
+  select.append(new Option('Выберите цифры', ''));
+  data.candidates.forEach(digits => select.append(new Option(digits, digits)));
+  const input = edit('', {box: data.box}, data.image_size, 'Цифры на счётчике');
+  input.placeholder = 'Введите цифры вручную';
+  select.onchange = () => { input.value = select.value; };
+  const precision = document.createElement('select');
+  precision.setAttribute('aria-label', 'Число дробных цифр');
+  precision.append(new Option('Сколько дробных цифр?', ''));
+  for (const n of [0, 1, 2, 3, 4]) precision.append(new Option(String(n), String(n)));
+  const form = document.createElement('div');
+  form.append(select, input, precision);
+  $('result').append(form);
+  highlight(data.box, data.image_size);
+  return () => {
+    const digits = input.value.trim();
+    if (precision.value === '' || !/^\d{1,10}$/.test(digits) || digits.length <= Number(precision.value)) {
+      throw new Error('Проверьте цифры и укажите длину дробной части.');
+    }
+    const n = Number(precision.value);
+    const value = n ? digits.slice(0, -n) + '.' + digits.slice(-n) : digits;
+    return {raw_digits: digits, current_reading: value.replace(/^0+(?=\d)/, ''), unit: 'м³'};
+  };
+}
 
 function highlight(box, size) {
   $('box').hidden = !box;
@@ -152,20 +231,37 @@ function showTable(data) {
 
 $('upload').onsubmit = async event => {
   event.preventDefault();
+  if ($('kind').value === 'meter' && !region) {
+    $('status').textContent = 'Сначала выделите окошко с цифрами.';
+    return;
+  }
   $('review').hidden = true;
   $('result').replaceChildren();
   $('submit').disabled = true;
+  $('kind').disabled = true;
+  $('photo').disabled = true;
   $('status').textContent = 'Распознаём изображение…';
   const file = $('photo').files[0];
   const kind = $('kind').value;
   try {
-    const response = await fetch('/api/ocr?kind=' + kind, {method: 'POST', body: file});
+    const params = new URLSearchParams({kind});
+    if (region) params.set('region', region.join(','));
+    const response = await fetch('/api/ocr?' + params, {method: 'POST', body: file});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);
     if (photoUrl) URL.revokeObjectURL(photoUrl);
     photoUrl = URL.createObjectURL(file);
     $('image').src = photoUrl;
     $('box').hidden = true;
+    $('crop').hidden = false;
+    $('download').hidden = false;
+    if (kind === 'meter') {
+      exportDraft = showMeter(data);
+      $('review').hidden = false;
+      $('status').textContent = data.candidates.length ? 'Сверьте цифры с окошком.' :
+        'Не удалось прочитать цифры. Выделите окошко заново или введите показание.';
+      return;
+    }
     exportDraft = kind === 'table' ? showTable(data) : showReceipt(data);
     $('review').hidden = false;
     $('status').textContent = !data.words.length ? 'Текст не найден.' :
@@ -173,8 +269,11 @@ $('upload').onsubmit = async event => {
       'Проверьте распознанные значения перед выгрузкой.';
   } catch (error) {
     $('status').textContent = error.message;
+    $('review').hidden = false;
   } finally {
     $('submit').disabled = false;
+    $('kind').disabled = false;
+    $('photo').disabled = false;
   }
 };
 

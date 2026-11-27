@@ -46,8 +46,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         kind = parse_qs(url.query).get("kind", [""])[0]
-        if kind not in {"table", "receipt"}:
-            self.send_json(400, {"error": "Выберите таблицу или квитанцию."})
+        if kind not in {"table", "receipt", "meter"}:
+            self.send_json(400, {"error": "Выберите тип изображения."})
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
@@ -64,13 +64,17 @@ class Handler(BaseHTTPRequestHandler):
                 with Image.open(path) as image:
                     if image.width * image.height > Image.MAX_IMAGE_PIXELS:
                         raise ValueError("Image too large.")
-                result = recognize(path, kind, os.getenv("OCR_TESSDATA_DIR"))
+                region = None
+                raw_region = parse_qs(url.query).get("region", [""])[0]
+                if raw_region:
+                    region = [float(value) for value in raw_region.split(",")]
+                result = recognize(path, kind, os.getenv("OCR_TESSDATA_DIR"), region)
         except TimeoutExpired:
             self.send_json(504, {"error": "Распознавание заняло слишком много времени."})
             return
         except (OSError, ValueError, Image.DecompressionBombError) as error:
             self.log_error("OCR failed: %s", error)
-            self.send_json(422, {"error": "Не удалось обработать изображение. Проверьте файл и настройку OCR."})
+            self.send_json(422, {"error": "Не удалось обработать изображение. Проверьте файл, выделенную область и настройку OCR."})
             return
         self.send_json(200, result)
 
