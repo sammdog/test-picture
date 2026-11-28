@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Разметка водосчётчиков</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#131b25;color:#f2f5fa}
+*{box-sizing:border-box}body{margin:0}main{max-width:1350px;margin:auto;padding:24px}
+header,.controls,.pager{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+h1{font-size:1.65rem;margin:0 0 14px}button,input,select{font:inherit}
+button,.pick,input[type=text],select{padding:.55em .7em;color:inherit;background:#273748;border:1px solid #74869a;border-radius:6px}
+button:not(:disabled),.pick{cursor:pointer}button:disabled{opacity:.45}
+.primary{background:#14735d}.pick input{position:absolute;width:1px;height:1px;opacity:0}.pick:focus-within{outline:2px solid #70e3bd}
+.grid{display:grid;grid-template-columns:minmax(0,2.5fr) minmax(270px,1fr);gap:16px;margin-top:12px}
+.panel{background:#1d2936;padding:14px;border-radius:9px;min-width:0}
+#viewport{overflow:auto;max-height:72vh;background:#0b1017}
+#frame{position:relative;width:100%}#photo{display:block;width:100%;height:auto;cursor:crosshair}
+svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+small,#step,#status{color:#c5d4e4}#callout{min-height:2.7em;margin:.5em 0}
+label.field{display:grid;gap:5px;margin:.8em 0}input[type=text]{width:100%}
+#saved{display:grid;gap:6px;margin:.7em 0}#fileName{overflow-wrap:anywhere}
+#status{min-height:1.5em}a.pick{text-decoration:none} [hidden]{display:none !important}
+@media(max-width:750px){main{padding:12px}.grid{grid-template-columns:1fr}#viewport{max-height:56vh}}
+</style>
+<main>
+<h1>Разметка водосчётчиков</h1>
+<header>
+<label class="pick">Добавить фото<input id="files" type="file" multiple accept="image/*"></label>
+<label class="pick">Открыть разметку<input id="import" type="file" accept=".json,application/json"></label>
+<button id="export" type="button" disabled>Скачать разметку JSON</button>
+<a id="offline" class="pick" href="meter-labeler.html" download hidden>Скачать страницу для работы офлайн</a>
+</header>
+<p id="status" role="status">Распакуйте ZIP и выберите сразу все фотографии.</p>
+<div id="workspace" hidden>
+  <div class="pager">
+    <button id="prev" type="button">← Назад</button>
+    <button id="next" type="button">Дальше →</button>
+    <button id="skip" type="button">Пропустить фото</button>
+    <span id="progress"></span>
+    <strong id="fileName"></strong>
+  </div>
+  <div class="grid">
+    <section class="panel">
+      <div class="controls">
+        <label>Масштаб <select id="zoom"><option value="100">По ширине</option><option value="150">150%</option><option value="200">200%</option><option value="300">300%</option></select></label>
+        <button id="undo" type="button">Отменить точку</button>
+        <button id="clear" type="button">Новый прибор</button>
+      </div>
+      <p id="callout" aria-live="polite"></p>
+      <div id="viewport"><div id="frame"><img id="photo" alt="Фото счётчика" draggable="false"><svg id="overlay" aria-hidden="true"></svg></div></div>
+    </section>
+    <section class="panel">
+      <form id="form">
+        <label class="field">Целая часть с нулями
+          <input id="reading" type="text" inputmode="numeric" pattern="[0-9]+" placeholder="Например, 00261" autocomplete="off">
+        </label>
+        <label><input id="unknown" type="checkbox"> Показание нечитаемо</label>
+        <label class="field">Заметка <input id="note" type="text" placeholder="Например, правый прибор, блик"></label>
+        <div class="controls">
+          <button id="saveNext" class="primary" type="submit">Сохранить и дальше ↵</button>
+          <button id="saveStay" type="button">Сохранить и добавить прибор</button>
+        </div>
+        <p id="step"><small>Обводите весь ряд барабанов. После четырёх углов можно отметить границу целой части одним дополнительным кликом. Для записи достаточно первых четырёх точек.</small></p>
+      </form>
+      <strong>Сохранённые приборы на фото</strong>
+      <div id="saved"></div>
+      <small>Нажмите на показание, чтобы исправить разметку. Для нового прибора обведите следующее окошко.</small>
+    </section>
+  </div>
+</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+$('offline').hidden = !location.protocol.startsWith('http');
+const key = 'meter-annotation-v1';
+const cornerNames = ['верхний левый','верхний правый','нижний правый','нижний левый'];
+const files = [];
+let index = 0, imageUrl, draft, editing = -1, ready = false;
+let records = [];
+try { records = JSON.parse(localStorage.getItem(key) || '[]'); } catch {}
+const identify = file => JSON.stringify([file.name,file.size]);
+const current = () => files[index];
+const row = () => records.find(record => record.file === current().name && record.bytes === current().size);
+const say = text => $('status').textContent = text;
+function persist() {
+  try { localStorage.setItem(key, JSON.stringify(records)); } catch {
+    say('Браузер не сохранил черновик. Скачайте JSON перед закрытием страницы.');
+  }
+  $('export').disabled = !records.length;
+}
+function resetDraft(value, at = -1) {
+  draft = value ? structuredClone(value) : {corners:[], separator:null, reading:'', unreadable:false, note:''};
+  editing = at;
+  $('reading').value = draft.reading || '';
+  $('unknown').checked = draft.unreadable;
+  $('reading').disabled = draft.unreadable;
+  $('note').value = draft.note;
+  draw();
+}
+function render() {
+  $('workspace').hidden = !files.length;
+  if (!files.length) return;
+  $('fileName').textContent = current().name;
+  const complete = files.filter(file => records.some(record => record.file === file.name && record.bytes === file.size)).length;
+  $('progress').textContent = (index + 1) + ' / ' + files.length + ' · сохранено ' + complete;
+  $('prev').disabled = index === 0;
+  $('next').disabled = index === files.length - 1;
+  $('zoom').value = '100';
+  $('frame').style.width = '100%';
+  if (imageUrl) URL.revokeObjectURL(imageUrl);
+  ready = false;
+  imageUrl = URL.createObjectURL(current());
+  $('photo').src = imageUrl;
+  $('saved').replaceChildren();
+  (row()?.meters || []).forEach((meter, at) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = (meter.reading || 'Нечитаемо') + (meter.note ? ' · ' + meter.note : '');
+    button.onclick = () => { if (canLeave()) resetDraft(meter, at); };
+    $('saved').append(button);
+  });
+  resetDraft();
+}
+function draw() {
+  $('overlay').replaceChildren();
+  if (ready) {
+    const width = $('photo').clientWidth;
+    const height = $('photo').clientHeight;
+    $('overlay').setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+    const meters = row()?.meters || [];
+    meters.forEach((meter, at) => { if (at !== editing) outline(meter, '#96a9bd', width, height); });
+    outline(draft, '#72edbb', width, height);
+  }
+  const count = draft.corners.length;
+  $('callout').textContent = count < 4 ? 'Укажите ' + cornerNames[count] + ' угол окошка.'
+    : draft.separator ? 'Готово. Введите целое показание или отметьте «Нечитаемо».'
+    : 'Введите показание или щёлкните по границе между целыми и дробными барабанами.';
+  $('undo').disabled = !count;
+}
+function outline(meter, color, width, height) {
+  if (!meter.corners.length) return;
+  const scaled = ([x,y]) => [x * width,y * height];
+  const points = meter.corners.map(scaled);
+  const svgElement = (tag, attributes) => {
+    const node = document.createElementNS('http://www.w3.org/2000/svg',tag);
+    for (const [name,value] of Object.entries(attributes)) node.setAttribute(name,value);
+    $('overlay').append(node);
+  };
+  svgElement(points.length === 4 ? 'polygon' : 'polyline', {
+    points:points.map(point=>point.join(',')).join(' '), fill:points.length === 4 ? '#72edbb17' : 'none',
+    stroke:color,'stroke-width':2
+  });
+  points.forEach(([cx,cy]) => svgElement('circle',{cx,cy,r:4,fill:color}));
+  if (meter.separator) {
+    const [cx,cy] = scaled(meter.separator);
+    svgElement('circle',{cx,cy,r:6,fill:'#ffd166',stroke:'#231b10','stroke-width':2});
+  }
+}
+function canLeave() {
+  const original = row()?.meters[editing];
+  const changed = original
+    ? JSON.stringify([draft.corners,draft.separator,$('reading').value,$('unknown').checked,$('note').value]) !==
+      JSON.stringify([original.corners,original.separator,original.reading || '',original.unreadable,original.note])
+    : draft.corners.length || $('reading').value || $('note').value || $('unknown').checked;
+  return !changed || confirm('Перейти без сохранения текущего окошка?');
+}
+function move(offset) {
+  const next = index + offset;
+  if (next >= 0 && next < files.length && canLeave()) { index = next; render(); }
+}
+function save(advance) {
+  const reading = $('reading').value.trim();
+  const unreadable = $('unknown').checked;
+  const corners = draft.corners;
+  const turns = corners.map(([x,y], i) => {
+    const [u,v] = corners[(i+1)%4], [a,b] = corners[(i+2)%4];
+    return (u-x)*(b-v) - (v-y)*(a-u);
+  });
+  if (corners.length !== 4 || !turns.every(turn=>turn > 0.000001)) {
+    say('Отметьте четыре угла по часовой стрелке, начиная с верхнего левого.');
+    return;
+  }
+  if (!unreadable && !/^[0-9]+$/.test(reading)) {
+    say('Введите целые цифры с ведущими нулями или отметьте «Нечитаемо».');
+    $('reading').focus();
+    return;
+  }
+  let record = row();
+  if (!record) {
+    record = {file:current().name,bytes:current().size,image_size:[$('photo').naturalWidth,$('photo').naturalHeight],meters:[]};
+    records.push(record);
+  }
+  delete record.skipped;
+  record.meters[editing < 0 ? record.meters.length : editing] = {
+    corners, separator:draft.separator, reading:unreadable ? null : reading,
+    integer_digits:unreadable ? null : reading.length, unreadable, note:$('note').value.trim()
+  };
+  say(advance && index === files.length-1 ? 'Сохранено. Можно скачать JSON.' : 'Окошко сохранено.');
+  persist();
+  if (advance && index < files.length-1) index++;
+  render();
+}
+$('files').onchange = event => {
+  const seen = new Set(files.map(identify));
+  for (const file of event.target.files) if (!seen.has(identify(file))) {
+    files.push(file);
+    seen.add(identify(file));
+  }
+  event.target.value = '';
+  if (files.length && !draft) { say('Выберите окошко на фото.'); render(); }
+  else if (files.length) {
+    $('next').disabled = index === files.length - 1;
+    const complete = files.filter(file => records.some(record => record.file === file.name && record.bytes === file.size)).length;
+    $('progress').textContent = (index + 1) + ' / ' + files.length + ' · сохранено ' + complete;
+  }
+};
+$('photo').onload = () => { ready = true; draw(); };
+$('photo').onerror = () => say('Браузер не открыл фото. Можно пропустить его и продолжить.');
+$('photo').onclick = event => {
+  if (!ready || draft.separator) return;
+  const rect = event.target.getBoundingClientRect();
+  const point = [(event.clientX-rect.left)/rect.width,(event.clientY-rect.top)/rect.height].map(x=>Math.max(0,Math.min(1,x)));
+  if (draft.corners.length < 4) draft.corners.push(point);
+  else draft.separator = point;
+  draw();
+};
+new ResizeObserver(() => { if (ready) draw(); }).observe($('photo'));
+$('zoom').onchange = () => { $('frame').style.width = $('zoom').value + '%'; };
+$('undo').onclick = () => { if (draft.separator) draft.separator=null; else draft.corners.pop(); draw(); };
+$('clear').onclick = () => { if (canLeave()) resetDraft(); };
+$('prev').onclick = () => move(-1);
+$('next').onclick = () => move(1);
+$('skip').onclick = () => {
+  if (row()?.meters.length) { move(1); return; }
+  if (!canLeave()) return;
+  if (!row()) records.push({file:current().name,bytes:current().size,meters:[],skipped:true});
+  say('Фото отмечено как пропущенное.');
+  persist();
+  if (index < files.length-1) index++;
+  render();
+};
+$('unknown').onchange = () => { $('reading').disabled = $('unknown').checked; };
+$('form').onsubmit = event => { event.preventDefault(); save(true); };
+$('saveStay').onclick = () => save(false);
+$('export').onclick = () => {
+  const data = {version:1,corner_order:['top_left','top_right','bottom_right','bottom_left'],coordinates:'normalized_xy_exif_oriented',photos:records};
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'meter-labels.json';
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
+$('import').onchange = async event => {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file || (draft && !canLeave())) return;
+  try {
+    const data = JSON.parse(await file.text());
+    const unitPoint = point => Array.isArray(point) && point.length === 2 &&
+      point.every(n=>typeof n === 'number' && n>=0 && n<=1);
+    if (data.version !== 1 || !Array.isArray(data.photos) || !data.photos.every(record =>
+      typeof record?.file === 'string' && Number.isSafeInteger(record.bytes) && Array.isArray(record.meters) &&
+      record.meters.every(meter => Array.isArray(meter?.corners) && meter.corners.length === 4 &&
+        meter.corners.every(unitPoint) && (meter.separator === null || unitPoint(meter.separator)) &&
+        typeof meter.unreadable === 'boolean' && typeof meter.note === 'string' &&
+        (meter.unreadable ? meter.reading === null : /^[0-9]+$/.test(meter.reading))))) throw Error();
+    const merged = new Map(records.map(record=>[JSON.stringify([record.file,record.bytes]),record]));
+    data.photos.forEach(record=>merged.set(JSON.stringify([record.file,record.bytes]),record));
+    records = [...merged.values()];
+    say('Разметка открыта. При необходимости добавьте исходные фото.');
+    persist();
+    render();
+  } catch { say('Не удалось открыть JSON. Выберите разметку, скачанную с этой страницы.'); }
+};
+persist();
+</script>
+</html>
