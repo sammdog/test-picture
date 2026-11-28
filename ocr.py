@@ -261,17 +261,17 @@ def read_meter_line(image, region, digits):
     scale = np.float32([width - 1, height - 1])
     points = np.float32(region).reshape(-1, 2) * scale
     if len(points) == 1:
-        if digits not in {4, 5}:
+        if digits not in {4, 5, 6}:
             raise ValueError("Для этого числа разрядов отметьте два конца ряда.")
         first, last = locate_row(image, points[0], digits)
     else:
         first, last = points
-        if digits in {4, 5} and last[0] > first[0]:
+        if digits in {4, 5, 6} and last[0] > first[0]:
             located = locate_row(image, points.mean(axis=0), digits)
             pitch = np.linalg.norm(last - first) / (digits - 1)
             # A nearby window can correct independent errors in both taps.
             if (located[1, 0] > located[0, 0]
-                    and np.all(np.linalg.norm(located - points, axis=1) <= pitch)):
+                    and np.all(np.linalg.norm(located - points, axis=1) <= 1.15 * pitch)):
                 first, last = located
     if last[0] <= first[0] or np.linalg.norm(last - first) < 16:
         raise ValueError("Отметьте первый и последний целые разряды слева направо.")

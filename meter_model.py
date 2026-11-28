@@ -138,7 +138,7 @@ def score_row(image, first, last, digits):
 
 def classify_row(image, first, last, digits):
     direct, margin = score_row(image, first, last, digits)
-    if digits not in {4, 5}:
+    if digits not in {4, 5, 6}:
         return direct, (first, last)
     weights = load_weights("meter_alignment.npz")
     step = (last - first) / (digits - 1)
