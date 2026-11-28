@@ -53,7 +53,7 @@ def wheel_features(cells):
     return np.float32(features)
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=4)
 def load_weights(filename):
     with np.load(Path(__file__).with_name(filename)) as data:
         return tuple(data[key] for key in data.files)
@@ -124,22 +124,34 @@ def refine_line(image, first, last, digits, weights):
     return points + shifts[:, :1] * step + shifts[:, 1:] * normal
 
 
-def score_row(image, first, last, digits):
-    hidden_weights, hidden_bias, output_weights, output_bias = load_weights("meter_weights.npz")
+def row_features(image, first, last, digits):
     features = wheel_features(wheel_crops(image, first, last, digits))
+    return features.reshape(-1, digits, features.shape[-1])
+
+
+def wheel_scores(features):
+    hidden_weights, hidden_bias, output_weights, output_bias = load_weights("meter_weights.npz")
     hidden = np.maximum(features @ hidden_weights + hidden_bias, 0)
-    logits = hidden @ output_weights + output_bias
-    scores = logits.reshape(-1, digits, 10).mean(axis=0)
+    return (hidden @ output_weights + output_bias).mean(axis=0)
+
+
+def score_row(image, first, last, digits):
+    features = row_features(image, first, last, digits)
+    scores = wheel_scores(features)
+    centers, center_norms, coefficients = load_weights("meter_glyphs.npz")
+    descriptors = features.mean(axis=0)
+    distances = ((descriptors ** 2).sum(axis=1, keepdims=True) + center_norms
+                 - 2 * (descriptors @ centers.T))
+    # Local corrections decay as the wheel crop differs from the training examples.
+    similarity = np.exp(-24 * np.maximum(distances, 0))
+    scores += similarity @ coefficients
     ranked = np.sort(scores, axis=1)
     # Use the weakest wheel to compare the two interpretations of the line.
     margin = float((ranked[:, -1] - ranked[:, -2]).min())
     return "".join(map(str, scores.argmax(axis=1))), margin
 
 
-def classify_row(image, first, last, digits):
-    direct, margin = score_row(image, first, last, digits)
-    if digits not in {4, 5, 6}:
-        return direct, (first, last)
+def aligned_line(image, first, last, digits):
     weights = load_weights("meter_alignment.npz")
     step = (last - first) / (digits - 1)
     normal = np.float32([-step[1], step[0]])
@@ -149,10 +161,17 @@ def classify_row(image, first, last, digits):
     )
     # Average the geometrical corrections so a one-pixel shift does not
     # move the final crop abruptly to a different wheel.
-    start, end = np.mean([
+    return np.mean([
         refine_line(image, first + delta, last + delta, digits, weights)
         for delta in nearby_lines
     ], axis=0)
+
+
+def classify_row(image, first, last, digits):
+    direct, margin = score_row(image, first, last, digits)
+    if digits not in {4, 5, 6}:
+        return direct, (first, last)
+    start, end = aligned_line(image, first, last, digits)
     if end[0] > start[0]:
         reading, confidence = score_row(image, start, end, digits)
         if confidence >= margin - 0.15:

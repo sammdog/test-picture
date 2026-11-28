@@ -16,7 +16,9 @@ from ocr import recognize
 ROOT = Path(__file__).resolve().parent
 PAGES = {"/": ROOT / "index.html", "/ocr": ROOT / "index.html"}
 MAX_UPLOAD = 10 * 1024 * 1024
-Image.MAX_IMAGE_PIXELS = 12_000_000
+MAX_DOCUMENT_PIXELS = 12_000_000
+MAX_METER_PIXELS = 20_000_000
+Image.MAX_IMAGE_PIXELS = MAX_METER_PIXELS
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -62,8 +64,10 @@ class Handler(BaseHTTPRequestHandler):
                 path = Path(directory) / "upload"
                 path.write_bytes(self.rfile.read(size))
                 with Image.open(path) as image:
-                    if image.width * image.height > Image.MAX_IMAGE_PIXELS:
-                        raise ValueError("Image too large.")
+                    limit = MAX_METER_PIXELS if kind == "meter" else MAX_DOCUMENT_PIXELS
+                    if image.width * image.height > limit:
+                        self.send_json(413, {"error": f"Разрешение изображения должно быть до {limit // 1_000_000} Мп."})
+                        return
                 region = None
                 raw_region = parse_qs(url.query).get("region", [""])[0]
                 if raw_region:
