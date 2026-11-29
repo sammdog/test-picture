@@ -257,6 +257,10 @@ def read_meter_line(image, region, digits):
         raise ValueError("Отметьте первый и последний целые разряды.")
     if not all(0 <= value <= 1 for value in region):
         raise ValueError("Точки должны быть внутри изображения.")
+    if len(region) == 2 and digits == 5:
+        from meter_tap_inference import read_meter_tap
+
+        return read_meter_tap(image, region)
     height, width = image.shape[:2]
     scale = np.float32([width - 1, height - 1])
     points = np.float32(region).reshape(-1, 2) * scale
