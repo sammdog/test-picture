@@ -47,10 +47,12 @@ class Handler(BaseHTTPRequestHandler):
         if url.path != "/api/ocr":
             self.send_error(404)
             return
-        kind = parse_qs(url.query).get("kind", [""])[0]
-        if kind not in {"table", "receipt", "meter"}:
+        params = parse_qs(url.query)
+        kind = params.get("kind", [""])[0]
+        if kind not in {"table", "receipt", "meter", "electric"}:
             self.send_json(400, {"error": "Выберите тип изображения."})
             return
+        is_meter = kind in {"meter", "electric"}
         try:
             size = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -64,16 +66,16 @@ class Handler(BaseHTTPRequestHandler):
                 path = Path(directory) / "upload"
                 path.write_bytes(self.rfile.read(size))
                 with Image.open(path) as image:
-                    limit = MAX_METER_PIXELS if kind == "meter" else MAX_DOCUMENT_PIXELS
+                    limit = MAX_METER_PIXELS if is_meter else MAX_DOCUMENT_PIXELS
                     if image.width * image.height > limit:
                         self.send_json(413, {"error": f"Разрешение изображения должно быть до {limit // 1_000_000} Мп."})
                         return
                 region = None
-                raw_region = parse_qs(url.query).get("region", [""])[0]
+                raw_region = params.get("region", [""])[0]
                 if raw_region:
                     region = [float(value) for value in raw_region.split(",")]
-                raw_digits = parse_qs(url.query).get("digits", [""])[0]
-                meter_digits = int(raw_digits) if kind == "meter" and raw_digits else None
+                raw_digits = params.get("digits", [""])[0]
+                meter_digits = int(raw_digits) if is_meter and raw_digits else None
                 result = recognize(path, kind, os.getenv("OCR_TESSDATA_DIR"), region, meter_digits)
         except TimeoutExpired:
             self.send_json(504, {"error": "Распознавание заняло слишком много времени."})

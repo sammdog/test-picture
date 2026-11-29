@@ -17,7 +17,7 @@ CANDIDATE_DETECTORS = (
 UNIT = np.float32([[0, 0], [1, 0], [1, 1], [0, 1]])
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=9)
 def net(name):
     options = rt.SessionOptions()
     options.intra_op_num_threads = 1
@@ -509,8 +509,16 @@ def read_meter_tap(image, position):
     locations = []
     primary, retry = read_jitter_evidence(image, position * size, locations)
     readings = rank_jitter(primary, retry)
+    if retry:
+        from meter_window_refinement import refine_readings
+
+        readings, refined_quad = refine_readings(image, position * size, readings)
+        if refined_quad is not None and readings and not any(
+            scores.get(readings[0], 0.0) > 0.0 for scores, _ in locations
+        ):
+            locations.append(({readings[0]: 1.0}, refined_quad))
     line = None
-    if readings:
+    if readings and locations:
         best, quad = max(locations, key=lambda item: item[0].get(readings[0], 0.0))
         if best.get(readings[0], 0.0) > 0.0:
             left = (quad[0] + quad[3]) * 0.5

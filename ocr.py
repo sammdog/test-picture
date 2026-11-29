@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from meter_model import classify_row, locate_row
+from meter_model import classify_row, classify_row_candidates, locate_row
 
 RECEIPT_FIELDS = {
     "period": r"(?:расч[её]тный\s+период|период)",
@@ -279,16 +279,24 @@ def read_meter_line(image, region, digits):
                 first, last = located
     if last[0] <= first[0] or np.linalg.norm(last - first) < 16:
         raise ValueError("Отметьте первый и последний целые разряды слева направо.")
-    reading, points = classify_row(image, first, last, digits)
+    if len(points) == 1:
+        candidates, points = classify_row_candidates(image, first, last, digits)
+    else:
+        reading, points = classify_row(image, first, last, digits)
+        candidates = [reading]
     line = np.clip(np.array(points) / scale, 0, 1).tolist()
-    return {"candidates": [reading], "line": line}
+    return {"candidates": candidates, "line": line}
 
 
 def recognize(path, kind, tessdata_dir=None, region=None, meter_digits=None):
     line_mode = kind == "meter" and meter_digits is not None
-    image = load_image(path, color=line_mode)
+    image = load_image(path, color=line_mode or kind == "electric")
     height, width = image.shape[:2]
     output = {"kind": kind, "image_size": [width, height], "requires_review": True}
+    if kind == "electric":
+        from electric_meter import read_electric_meter
+
+        return {**output, **read_electric_meter(image, region, meter_digits)}
     if line_mode:
         return {**output, **read_meter_line(image, region, meter_digits)}
     if kind == "meter":

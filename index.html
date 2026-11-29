@@ -21,7 +21,7 @@ button:disabled { opacity: .5; cursor: default }
 #preview { position: relative }
 img { width: 100%; display: block }
 #outline { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none }
-#outline[hidden], #meter-settings[hidden] { display: none }
+#outline[hidden], #meter-settings[hidden], #electric-settings[hidden] { display: none }
 #box { position: absolute; border: 3px solid #ffca61; pointer-events: none }
 table { border-collapse: collapse; width: 100%; margin-bottom: 12px }
 td, th { padding: 5px; border: 1px solid #526783; text-align: left }
@@ -33,9 +33,9 @@ td input { min-width: 85px; width: 100% }
   <form id="upload">
     <label>Документ
       <select id="kind">
-        <option value="table">Скриншот таблицы</option>
+        <option value="table">Фото или скриншот таблицы</option>
         <option value="meter">Фото водосчётчика</option>
-        <option value="receipt">Фото квитанции</option>
+        <option value="electric">Фото электросчётчика</option>
       </select>
     </label>
     <label>Изображение
@@ -49,10 +49,19 @@ td input { min-width: 85px; width: 100% }
       <button id="crop" type="button" hidden>Выделить область</button>
       <div id="meter-mode" hidden>
         <button id="line-mode" type="button">Отметить два конца</button>
+        <button id="manual-entry" type="button">Ввести вручную</button>
       </div>
       <label id="meter-settings" hidden>Целые разряды, включая нули
         <small>Например, у 00356 — 5 разрядов.</small>
         <input id="meter-digits" type="number" min="2" max="10" step="1" value="5" required>
+      </label>
+      <label id="electric-settings" hidden>Целые разряды
+        <select id="electric-digits">
+          <option value="">Автоматически</option>
+          <option value="4">4</option>
+          <option value="5">5</option>
+          <option value="6">6</option>
+        </select>
       </label>
       <div id="preview"><img id="image" alt="Загруженный документ"><div id="box" hidden></div><svg id="outline" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" hidden><polyline fill="none" stroke="#ffca61" stroke-width="3" vector-effect="non-scaling-stroke"></polyline><circle id="line-start" r="0.65" fill="#ffca61"></circle><circle id="line-end" r="0.65" fill="#ffca61"></circle></svg></div>
     </div>
@@ -65,13 +74,9 @@ td input { min-width: 85px; width: 100% }
 </main>
 <script>
 const $ = id => document.getElementById(id);
-const fields = {
-  period: 'Период', postal_code: 'Индекс отделения', meter_id: 'Прибор',
-  resource: 'Ресурс', unit: 'Единица', previous_reading: 'Предыдущее показание',
-  current_reading: 'Текущее показание', consumption: 'Расход',
-  rate_rub: 'Тариф', cost_rub: 'Стоимость'
-};
-const receiptKeys = {period: 'period', resource: 'resource', consumption: 'volume', rate_rub: 'tariff', cost_rub: 'total'};
+const isMeter = kind => kind === 'meter' || kind === 'electric';
+const meterUnit = kind => kind === 'electric' ? 'кВт·ч' : 'м³';
+const meterCount = kind => kind === 'electric' ? $('electric-digits').value : $('meter-digits').value;
 let exportDraft;
 let photoUrl;
 let corners = [];
@@ -98,25 +103,32 @@ function resetPreview() {
   $('review').hidden = false;
   $('crop').hidden = false;
   $('meter-settings').hidden = $('kind').value !== 'meter';
-  $('meter-mode').hidden = $('kind').value !== 'meter';
+  $('meter-mode').hidden = !isMeter($('kind').value);
+  $('line-mode').hidden = $('kind').value !== 'meter';
+  $('electric-settings').hidden = $('kind').value !== 'electric';
   manualLine = false;
-  $('crop').textContent = $('kind').value === 'meter' ? 'Отметить ряд цифр' : 'Выделить область';
-  if ($('kind').value === 'meter') $('crop').click();
+  $('crop').textContent = isMeter($('kind').value) ? 'Отметить ряд цифр' : 'Выделить область';
+  if (isMeter($('kind').value)) $('crop').click();
 }
 
 $('photo').onchange = resetPreview;
 $('kind').onchange = resetPreview;
-$('meter-digits').onchange = () => {
-  if (!manualLine && ![4, 5, 6].includes(Number($('meter-digits').value))) {
-    startSelection(true);
-  }
-};
+$('meter-digits').onchange = () => startSelection(false);
+$('electric-digits').onchange = () => startSelection(false);
 $('crop').onclick = () => startSelection(false);
 $('line-mode').onclick = () => startSelection(true);
+$('manual-entry').onclick = () => {
+  const kind = $('kind').value;
+  selecting = false;
+  $('result').replaceChildren();
+  exportDraft = showMeter({candidates: [], line: null, unit: meterUnit(kind)}, Number(meterCount(kind)) || 10);
+  $('download').hidden = false;
+  $('status').textContent = 'Введите целое показание.';
+};
 
 function startSelection(useLine) {
   const digits = Number($('meter-digits').value);
-  manualLine = useLine || ![4, 5, 6].includes(digits);
+  manualLine = $('kind').value === 'meter' && (useLine || ![4, 5, 6].includes(digits));
   corners = [];
   region = null;
   selecting = true;
@@ -124,7 +136,7 @@ function startSelection(useLine) {
   $('outline').setAttribute('hidden', '');
   $('download').hidden = true;
   $('result').replaceChildren();
-  $('status').textContent = $('kind').value === 'meter' ?
+  $('status').textContent = isMeter($('kind').value) ?
     (manualLine ? 'Нажмите на центр первой цифры целой части.' :
       'Нажмите примерно на середину ряда целых цифр.') :
     'Нажмите на верхний левый угол нужной области.';
@@ -132,7 +144,7 @@ function startSelection(useLine) {
 
 $('image').onclick = event => {
   if (!selecting) return;
-  const meter = $('kind').value === 'meter';
+  const meter = isMeter($('kind').value);
   const rect = $('image').getBoundingClientRect();
   corners.push([(event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height]);
   if (meter && !manualLine) {
@@ -173,15 +185,16 @@ function showOutline(points = corners) {
 }
 
 function showMeter(data, count) {
-  const suggestion = data.candidates.length === 1 ? data.candidates[0] : '';
+  const [suggestion = '', ...alternatives] = data.candidates.slice(0, 3);
   const input = edit(suggestion, null, data.image_size, 'Целые цифры на счётчике');
   input.inputMode = 'numeric';
   input.placeholder = 'Введите целые цифры';
   const form = document.createElement('div');
-  if (data.candidates.length > 1) {
+  form.append(input);
+  if (alternatives.length) {
     const options = document.createElement('p');
-    options.textContent = 'Варианты OCR: ';
-    data.candidates.forEach(digits => {
+    options.textContent = 'Другие варианты ';
+    alternatives.forEach(digits => {
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = digits;
@@ -190,15 +203,14 @@ function showMeter(data, count) {
     });
     form.append(options);
   }
-  form.append(input);
   $('result').append(form);
-  showOutline(data.line || corners);
+  if ((data.line || corners).length) showOutline(data.line || corners);
   return () => {
     const digits = input.value.trim();
     if (!/^\d+$/.test(digits) || digits.length > count) {
-      throw new Error('Введите целые кубометры цифрами.');
+      throw new Error('Введите целое показание цифрами.');
     }
-    return {raw_digits: digits, current_reading: String(Number(digits)), unit: 'м³'};
+    return {raw_digits: digits, current_reading: String(Number(digits)), unit: data.unit || 'м³'};
   };
 }
 
@@ -220,100 +232,41 @@ function edit(value, candidate, size, name) {
   return input;
 }
 
-function showReceipt(data) {
-  const table = document.createElement('table');
-  const inputs = Object.entries(receiptKeys).map(([key, source]) => {
-    const candidates = data.fields[source] || [];
-    const candidate = candidates.length === 1 ? candidates[0] : null;
-    const row = table.insertRow();
-    row.insertCell().textContent = source === 'total' ? 'Сумма по документу' : fields[key];
-    const cell = row.insertCell();
-    const input = edit(candidate?.value || '', candidate, data.image_size, fields[key]);
-    cell.append(input);
-    if (candidate?.label) {
-      const caption = document.createElement('small');
-      caption.textContent = candidate.label;
-      cell.append(document.createElement('br'), caption);
-    }
-    if (candidates.length > 1) {
-      const select = document.createElement('select');
-      select.setAttribute('aria-label', 'Кандидаты: ' + fields[key]);
-      select.append(new Option('Выберите значение', ''));
-      candidates.forEach((item, index) => select.append(new Option(item.label ? item.label + ' · ' + item.value : item.value, index)));
-      let chosen = null;
-      input.addEventListener('focus', () => highlight(chosen?.box, data.image_size));
-      select.onchange = () => {
-        chosen = select.value === '' ? null : candidates[Number(select.value)];
-        input.value = chosen?.value || '';
-        highlight(chosen?.box, data.image_size);
-      };
-      cell.append(select);
-    }
-    return [key, input];
-  });
-  $('result').append(table);
-  return () => Object.fromEntries(inputs.map(([key, input]) => [key, input.value]));
-}
-
 function showTable(data) {
   const table = document.createElement('table');
-  const width = Math.max(0, ...data.rows.map(row => row.length));
-  const header = table.insertRow();
-  const mapping = Array.from({length: width}, (_, index) => {
-    const select = document.createElement('select');
-    select.setAttribute('aria-label', 'Поле для колонки ' + (index + 1));
-    select.append(new Option('Не импортировать', ''));
-    Object.entries(fields).forEach(([key, label]) => select.append(new Option(label, key)));
-    header.insertCell().append(select);
-    return select;
-  });
   const inputs = data.rows.map((source, index) => {
     const row = table.insertRow();
-    return mapping.map((_, column) => {
-      const candidate = source[column];
+    return source.map((candidate, column) => {
       const input = edit(candidate?.text || '', candidate, data.image_size, `Строка ${index + 1}, колонка ${column + 1}`);
       row.insertCell().append(input);
       return input;
     });
   });
-  const label = document.createElement('label');
-  const skip = document.createElement('input');
-  skip.type = 'checkbox';
-  skip.checked = true;
-  label.style.display = 'block';
-  label.append(skip, ' Первая строка содержит заголовки');
-  $('result').append(label, table);
-  return () => {
-    const keys = mapping.map(select => select.value).filter(Boolean);
-    if (!keys.length) throw new Error('Выберите поле хотя бы для одной колонки.');
-    if (new Set(keys).size !== keys.length) throw new Error('Назначьте каждое поле одной колонке.');
-    const rows = inputs.slice(skip.checked ? 1 : 0);
-    if (!rows.length) throw new Error('В таблице нет строк для выгрузки.');
-    return rows.map(row => Object.fromEntries(mapping.flatMap((select, index) =>
-      select.value ? [[select.value, row[index].value]] : []
-    )));
-  };
+  $('result').append(table);
+  return () => inputs.map(row => row.map(input => input.value));
 }
 
 $('upload').onsubmit = async event => {
   event.preventDefault();
-  if ($('kind').value === 'meter' && (!region || !$('meter-digits').reportValidity())) {
+  if (isMeter($('kind').value) && (!region || ($('kind').value === 'meter' && !$('meter-digits').reportValidity()))) {
     $('status').textContent = 'Сначала выделите окошко с цифрами.';
     return;
   }
-  $('review').hidden = true;
+  $('review').hidden = !isMeter($('kind').value);
   $('result').replaceChildren();
+  $('download').hidden = true;
   $('submit').disabled = true;
   $('kind').disabled = true;
   $('photo').disabled = true;
+  for (const id of ['crop', 'line-mode', 'meter-digits', 'electric-digits', 'manual-entry']) $(id).disabled = true;
   $('status').textContent = 'Распознаём изображение…';
   const file = $('photo').files[0];
   const kind = $('kind').value;
   try {
     const params = new URLSearchParams({kind});
     if (region) params.set('region', region.join(','));
-    const count = Number($('meter-digits').value);
-    if (kind === 'meter') params.set('digits', count);
+    const count = isMeter(kind) ? meterCount(kind) : '';
+    if (count) params.set('digits', count);
     const response = await fetch('/api/ocr?' + params, {method: 'POST', body: file});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);
@@ -324,15 +277,15 @@ $('upload').onsubmit = async event => {
     $('outline').setAttribute('hidden', '');
     $('crop').hidden = false;
     $('download').hidden = false;
-    if (kind === 'meter') {
-      exportDraft = showMeter(data, count);
+    if (isMeter(kind)) {
+      exportDraft = showMeter({...data, unit: meterUnit(kind)}, Number(count) || 10);
       $('review').hidden = false;
       $('status').textContent = data.candidates.length === 1 ? 'Проверьте показание в черновике перед выгрузкой.' :
         data.candidates.length > 1 ? 'Выберите верный вариант или введите цифры вручную.' :
-        'Нет кандидатов. Проверьте, что линия заканчивается до дробных цифр и число разрядов включает ведущие нули.';
+        'Показание не распознано. Коснитесь ряда ещё раз или введите цифры вручную.';
       return;
     }
-    exportDraft = kind === 'table' ? showTable(data) : showReceipt(data);
+    exportDraft = showTable(data);
     $('review').hidden = false;
     $('status').textContent = !data.words.length ? 'Текст не найден.' :
       data.layout === 'candidate_rows' ? 'Сетка не определена. Проверьте расположение всех ячеек.' :
@@ -340,11 +293,12 @@ $('upload').onsubmit = async event => {
   } catch (error) {
     $('status').textContent = error.message;
     $('review').hidden = false;
-    if (kind === 'meter' && region) showOutline();
+    if (isMeter(kind) && region) showOutline();
   } finally {
     $('submit').disabled = false;
     $('kind').disabled = false;
     $('photo').disabled = false;
+    for (const id of ['crop', 'line-mode', 'meter-digits', 'electric-digits', 'manual-entry']) $(id).disabled = false;
   }
 };
 

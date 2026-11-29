@@ -135,7 +135,7 @@ def wheel_scores(features):
     return (hidden @ output_weights + output_bias).mean(axis=0)
 
 
-def score_row(image, first, last, digits):
+def row_evidence(image, first, last, digits):
     features = row_features(image, first, last, digits)
     scores = wheel_scores(features)
     centers, center_norms, coefficients = load_weights("meter_glyphs.npz")
@@ -148,6 +148,11 @@ def score_row(image, first, last, digits):
     ranked = np.sort(scores, axis=1)
     # Use the weakest wheel to compare the two interpretations of the line.
     margin = float((ranked[:, -1] - ranked[:, -2]).min())
+    return scores, margin
+
+
+def score_row(image, first, last, digits):
+    scores, margin = row_evidence(image, first, last, digits)
     return "".join(map(str, scores.argmax(axis=1))), margin
 
 
@@ -167,13 +172,32 @@ def aligned_line(image, first, last, digits):
     ], axis=0)
 
 
-def classify_row(image, first, last, digits):
-    direct, margin = score_row(image, first, last, digits)
-    if digits not in {4, 5, 6}:
-        return direct, (first, last)
-    start, end = aligned_line(image, first, last, digits)
-    if end[0] > start[0]:
-        reading, confidence = score_row(image, start, end, digits)
-        if confidence >= margin - 0.15:
-            return reading, (start, end)
+def best_row_evidence(image, first, last, digits):
+    direct, margin = row_evidence(image, first, last, digits)
+    if digits in {4, 5, 6}:
+        start, end = aligned_line(image, first, last, digits)
+        if end[0] > start[0]:
+            scores, confidence = row_evidence(image, start, end, digits)
+            if confidence >= margin - 0.15:
+                return scores, (start, end)
     return direct, (first, last)
+
+
+def classify_row(image, first, last, digits):
+    scores, points = best_row_evidence(image, first, last, digits)
+    return "".join(map(str, scores.argmax(axis=1))), points
+
+
+def classify_row_candidates(image, first, last, digits):
+    scores, points = best_row_evidence(image, first, last, digits)
+    ranked = np.argsort(-scores, axis=1, kind="stable")[:, :3]
+    best = ranked[:, 0]
+    reading = "".join(map(str, best))
+    alternatives = np.take_along_axis(scores, ranked[:, 1:], axis=1)
+    costs = scores[np.arange(digits), best, None] - alternatives
+    candidates = [reading]
+    for flat_index in costs.ravel().argsort(kind="stable")[:2]:
+        digit, alternative = divmod(int(flat_index), 2)
+        replacement = str(ranked[digit, alternative + 1])
+        candidates.append(reading[:digit] + replacement + reading[digit + 1:])
+    return candidates, points
