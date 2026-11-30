@@ -20,6 +20,7 @@ from meter_tap_inference import (
 )
 
 COUNTS = (4, 5, 6)
+DISPLAY_COUNTS = (2, 3, *COUNTS)
 LAYOUTS = tuple(
     product((0.0, -0.24, 0.24), (0.0, -0.14, 0.14), (1.0, 0.80), (0.0, -0.10, 0.10))
 )
@@ -61,9 +62,7 @@ def locate_patches(image, tap):
     return np.float32(patches), matrices
 
 
-def proposals(patches, matrices, model):
-    output = net(model).run(None, {"image": patches})[0]
-    found = []
+def projected_windows(output, matrices, min_aspect=1.85, max_margin=0.43):
     for raw, matrix in zip(output, matrices):
         q = raw[1:9].reshape(4, 2) * 64
         if not cv2.isContourConvex(q) or cv2.contourArea(q, oriented=True) < 14:
@@ -73,16 +72,23 @@ def proposals(patches, matrices, model):
         margin = np.linalg.norm(q.mean(axis=0) - 32)
         if not (
             15 < width < 63
-            and 1.85 * height < width < 16 * height
-            and margin < 0.43 * width
+            and min_aspect * height < width < 16 * height
+            and margin < max_margin * width
         ):
             continue
         if q.min() < -6 or q.max() > 70:
             continue
         quad = cv2.transform(q[None], cv2.invertAffineTransform(matrix))[0]
+        yield float(raw[0] - 0.16 * margin), quad, raw
+
+
+def proposals(patches, matrices, model):
+    output = net(model).run(None, {"image": patches})[0]
+    found = []
+    for score, quad, raw in projected_windows(output, matrices):
         count = softmax_logits(raw[10:13], 1.15)
         lcd = 1 / (1 + np.exp(-np.clip(raw[13], -15.0, 15.0)))
-        found.append((float(raw[0] - 0.16 * margin), quad, count, float(lcd)))
+        found.append((score, quad, count, float(lcd)))
     return sorted(found, key=lambda item: item[0], reverse=True)
 
 
@@ -210,8 +216,213 @@ def display_windows(image, windows):
     return crops, sources
 
 
+def area_between(quad, left, right, top=0.0, bottom=1.0):
+    box = np.float32([[left, top], [right, top], [right, bottom], [left, bottom]])
+    return cv2.perspectiveTransform(box[None], cv2.getPerspectiveTransform(UNIT, quad))[
+        0
+    ]
+
+
+def split_display_text(text, separator, decimal, integer_crop):
+    match = re.fullmatch(
+        r"(?:(?:[ТT][1-4]|1[.]8[.][0-4])[\s–-]+)?([0-9]{2,9})(?:[.,]([0-9]{1,3}))?",
+        text,
+    )
+    if not match:
+        return None
+    integer, fraction = match.groups()
+    if fraction or decimal <= 1.0 or integer_crop:
+        if len(integer) in DISPLAY_COUNTS:
+            return integer, fraction, 0.88 if fraction and not integer_crop else 0.43
+        return None
+    # A dim decimal point can be lost by OCR even though its position is visible to the locator.
+    estimate = (len(integer) + 0.25) * separator - 0.10
+    count = round(estimate)
+    if (
+        count in DISPLAY_COUNTS
+        and 1 <= len(integer) - count <= 3
+        and abs(count - estimate) <= 0.32
+    ):
+        return integer[:count], integer[count:], 0.32
+    return None
+
+
+def whole_display_readings(image, tap, patches, matrices, forced_count):
+    output = net("electric-lcd-window.onnx").run(None, {"image": patches})[0]
+    proposals = [
+        (score, quad, raw[9:11], 1.0)
+        for score, quad, raw in projected_windows(
+            output, matrices, min_aspect=1.24, max_margin=0.62
+        )
+    ]
+    windows = cluster(sorted(proposals, key=lambda r: -r[0]))
+    if not windows or windows[0][0] < 1.3:
+        return {}
+    strongest = windows[0][0]
+    crops, sources = [], []
+    layouts = (
+        (0.0, 1.0, 0.0, 1.0),
+        (-0.07, 1.08, 0.0, 1.0),
+        (0.05, 1.05, 0.08, 0.99),
+        (-0.04, 1.05, -0.13, 1.13),
+        (-0.08, 1.0, 0.05, 1.04),
+        (0.02, 1.04, -0.07, 1.0),
+    )
+    for index, (detection, quad, (separator, decimal), _) in enumerate(windows[:7]):
+        if detection < max(0.7, strongest - 4.0):
+            continue
+        for left, right, top, bottom in layouts if index < 4 else layouts[:2]:
+            new_quad = area_between(quad, left, right, top, bottom)
+            crops.append(rectified(image, new_quad))
+            penalty = abs(left) + abs(right - 1) + abs(top) + abs(bottom - 1)
+            sources.append(
+                (
+                    detection,
+                    new_quad,
+                    (separator - left) / (right - left),
+                    decimal,
+                    penalty,
+                    False,
+                )
+            )
+        if index < 3 and 0.36 < separator < 0.92:
+            for left, offset in ((0.0, 0.0), (-0.04, 0.03), (0.025, -0.03)):
+                integer_quad = area_between(quad, left, separator + offset)
+                crops.append(rectified(image, integer_quad))
+                sources.append(
+                    (
+                        detection,
+                        integer_quad,
+                        1.0,
+                        decimal,
+                        abs(left) + abs(offset),
+                        True,
+                    )
+                )
+    results = {}
+    for (text, confidence), source in zip(read_strips(crops), sources):
+        detection, quad, separator, decimal, penalty, integer_crop = source
+        if confidence < 0.75:
+            continue
+        reading = split_display_text(text, separator, decimal, integer_crop)
+        if reading is None:
+            continue
+        integer, fraction, strength = reading
+        count = len(integer)
+        if forced_count is not None and count != forced_count:
+            continue
+        ratio = (
+            count / (count + len(fraction) + 0.25)
+            if fraction and not integer_crop
+            else 1.0
+        )
+        int_quad = area_between(quad, 0.0, ratio)
+        dest = cv2.perspectiveTransform(
+            np.float32(tap)[None, None], cv2.getPerspectiveTransform(int_quad, UNIT)
+        )[0, 0]
+        if not (-0.07 <= dest[0] <= 1.07 and -0.36 <= dest[1] <= 1.36):
+            continue
+        geometry = np.exp(0.15 * (detection - strongest) - 1.1 * penalty)
+        boundary = np.exp(-1.8 * abs(ratio - np.clip(separator, 0.33, 1.0)))
+        lcd_support = 1 / (1 + np.exp(-np.clip(detection - 1.3, -14, 14)))
+        score = strength * confidence**4 * geometry * boundary * lcd_support
+        key = int(integer)
+        if score > results.get(key, (0, None, None))[0]:
+            results[key] = (score, integer, int_quad)
+    return results
+
+
+def scan_display(image, tap, forced_count):
+    crops, quads = [], []
+    for width in np.geomspace(0.06, 0.72, 13) * min(image.shape[:2]):
+        for aspect, tap_fraction in (
+            (2.6, 0.35),
+            (3.6, 0.35),
+            (3.0, 0.30),
+            (3.0, 0.42),
+        ):
+            half_height = width / (2 * aspect)
+            left = -width * tap_fraction
+            right = left + width
+            quad = tap + np.float32(
+                [
+                    [left, -half_height],
+                    [right, -half_height],
+                    [right, half_height],
+                    [left, half_height],
+                ]
+            )
+            crops.append(rectified(image, quad))
+            quads.append(quad)
+    matches = {}
+    for quad, (text, confidence) in zip(quads, read_strips(crops)):
+        match = re.fullmatch(r"([0-9]{2,6})[.,]([0-9]{1,3})", text)
+        if confidence < 0.80 or not match:
+            continue
+        integer, fraction = match.groups()
+        if forced_count is not None and len(integer) != forced_count:
+            continue
+        ratio = len(integer) / (len(integer) + len(fraction) + 0.25)
+        matches.setdefault(int(integer), []).append(
+            (confidence, integer, area_between(quad, 0.0, ratio))
+        )
+    results = {}
+    for key, items in matches.items():
+        if len(items) < 2:
+            continue
+        best = max(items, key=lambda item: item[0])
+        score = 0.70 * best[0] ** 4 * min(1.0, len(items) / 5)
+        results[key] = (score, best[1], best[2])
+    return results
+
+
+def display_rankings(image, tap, patches, matrices, forced_count):
+    evidence = whole_display_readings(image, tap, patches, matrices, forced_count)
+    if max((item[0] for item in evidence.values()), default=0.0) < 0.62:
+        merge_readings(evidence, scan_display(image, tap, forced_count))
+    return sorted(evidence.values(), key=lambda item: -item[0])
+
+
+def combine_options(legacy, display):
+    if not display:
+        return legacy[:3]
+    confidence, reading, quad = display[0]
+    suggestion = (reading, quad)
+    if not legacy:
+        return [(reading, quad) for _, reading, quad in display[:3]]
+    if confidence < 0.12 or int(reading) == int(legacy[0][0]):
+        return legacy[:3]
+    # Keep the primary legacy reading available when the complete LCD row is interpreted differently.
+    ranked = (
+        [suggestion, *legacy]
+        if confidence >= 0.52
+        else [legacy[0], suggestion, *legacy[1:]]
+    )
+    choices = {}
+    for value, source in ranked:
+        choices.setdefault(int(value), (value, source))
+    return list(choices.values())[:3]
+
+
+def merge_readings(readings, other):
+    for key, (score, reading, quad) in other.items():
+        if key in readings:
+            previous, value, source = readings[key]
+            readings[key] = (
+                max(score, previous) + 0.50 * min(score, previous),
+                value if previous > score else reading,
+                source if previous > score else quad,
+            )
+        else:
+            readings[key] = (score, reading, quad)
+
+
 def meter_results(image, tap, forced_count=None):
     patches, matrices = locate_patches(image, tap)
+    display = display_rankings(image, tap, patches, matrices, forced_count)
+    if forced_count in (2, 3):
+        options = combine_options([], display)
+        return [value for value, _ in options], options[0][1] if options else None
     windows = []
     for model in ("electric-locator-base.onnx", "electric-locator.onnx"):
         ranked = cluster(proposals(patches, matrices, model))
@@ -223,9 +434,6 @@ def meter_results(image, tap, forced_count=None):
             for detection, quad, prior, lcd in ranked[:4]
             if detection >= strongest - 4.6
         )
-    if not windows:
-        return [], None
-
     readings = {}
     sizes = (forced_count,) if forced_count is not None else COUNTS
     strips, sources = display_windows(image, windows)
@@ -275,19 +483,11 @@ def meter_results(image, tap, forced_count=None):
                     key = int(reading)
                     if score > readings.get(key, (0, None, None))[0]:
                         readings[key] = (score, reading, quad)
-    for key, (score, reading, quad) in text_results.items():
-        if key in readings:
-            wheel_score, wheel_reading, wheel_quad = readings[key]
-            readings[key] = (
-                max(score, wheel_score) + 0.50 * min(score, wheel_score),
-                wheel_reading if wheel_score > score else reading,
-                wheel_quad if wheel_score > score else quad,
-            )
-        else:
-            readings[key] = (score, reading, quad)
+    merge_readings(readings, text_results)
     ranked = sorted(readings.values(), key=lambda item: -item[0])
-    options = [reading for score, reading, _ in ranked[:3] if score >= 0.008]
-    return options, ranked[0][2] if options else None
+    legacy = [(reading, quad) for score, reading, quad in ranked[:3] if score >= 0.008]
+    options = combine_options(legacy, display)
+    return [value for value, _ in options], options[0][1] if options else None
 
 
 def read_electric_meter(image, position, digits=None):
@@ -298,8 +498,8 @@ def read_electric_meter(image, position, digits=None):
         or ((point < 0) | (point > 1)).any()
     ):
         raise ValueError("Коснитесь ряда цифр на фото.")
-    if digits is not None and digits not in COUNTS:
-        raise ValueError("Укажите 4, 5 или 6 целых разрядов.")
+    if digits is not None and digits not in DISPLAY_COUNTS:
+        raise ValueError("Укажите от 2 до 6 целых разрядов.")
     h, w = image.shape[:2]
     scale = np.float32([max(1, w - 1), max(1, h - 1)])
     options, quad = meter_results(image, point * scale, digits)

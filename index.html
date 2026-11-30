@@ -58,6 +58,8 @@ td input { min-width: 85px; width: 100% }
       <label id="electric-settings" hidden>Целые разряды
         <select id="electric-digits">
           <option value="">Автоматически</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
           <option value="4">4</option>
           <option value="5">5</option>
           <option value="6">6</option>
@@ -138,6 +140,7 @@ function startSelection(useLine) {
   $('result').replaceChildren();
   $('status').textContent = isMeter($('kind').value) ?
     (manualLine ? 'Нажмите на центр первой цифры целой части.' :
+      $('kind').value === 'electric' ? 'Нажмите на середину целого показания в кВт·ч.' :
       'Нажмите примерно на середину ряда целых цифр.') :
     'Нажмите на верхний левый угол нужной области.';
 }
