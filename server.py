@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -11,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image
 
+from meter_tap_inference import MeterModelError
 from ocr import recognize
 
 ROOT = Path(__file__).resolve().parent
@@ -80,9 +82,17 @@ class Handler(BaseHTTPRequestHandler):
         except TimeoutExpired:
             self.send_json(504, {"error": "Распознавание заняло слишком много времени."})
             return
+        except MeterModelError as error:
+            traceback.print_exc()
+            self.send_json(503, {"error": str(error)})
+            return
         except (OSError, ValueError, Image.DecompressionBombError) as error:
             self.log_error("OCR failed: %s", error)
             self.send_json(422, {"error": "Не удалось обработать изображение. Проверьте файл, выделенную область и настройку OCR."})
+            return
+        except Exception:
+            traceback.print_exc()
+            self.send_json(500, {"error": "Сбой при распознавании. Подробности в окне сервера."})
             return
         self.send_json(200, result)
 

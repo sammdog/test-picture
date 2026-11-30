@@ -270,6 +270,15 @@ def read_meter_line(image, region, digits):
         first, last = locate_row(image, points[0], digits)
     else:
         first, last = points
+        if digits == 5 and last[0] > first[0] and np.linalg.norm(last - first) >= 16:
+            from meter_tap_inference import MeterModelError, read_marked_wheels
+
+            try:
+                candidates = read_marked_wheels(image, first, last, digits)
+            except MeterModelError:
+                candidates = []
+            if candidates:
+                return {"candidates": candidates, "line": (points / scale).tolist()}
         if digits in {4, 5, 6} and last[0] > first[0]:
             located = locate_row(image, points.mean(axis=0), digits)
             pitch = np.linalg.norm(last - first) / (digits - 1)

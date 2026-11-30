@@ -251,6 +251,10 @@ function showTable(data) {
 
 $('upload').onsubmit = async event => {
   event.preventDefault();
+  if (location.protocol === 'file:') {
+    $('status').textContent = 'Запустите server.py и откройте /ocr по адресу из окна сервера.';
+    return;
+  }
   if (isMeter($('kind').value) && (!region || ($('kind').value === 'meter' && !$('meter-digits').reportValidity()))) {
     $('status').textContent = 'Сначала выделите окошко с цифрами.';
     return;
@@ -270,7 +274,12 @@ $('upload').onsubmit = async event => {
     if (region) params.set('region', region.join(','));
     const count = isMeter(kind) ? meterCount(kind) : '';
     if (count) params.set('digits', count);
-    const response = await fetch('/api/ocr?' + params, {method: 'POST', body: file});
+    const response = await fetch('/api/ocr?' + params, {method: 'POST', body: file}).catch(() => {
+      throw new Error('Связь с сервером прервалась. Проверьте окно server.py и повторите распознавание.');
+    });
+    if (!response.headers.get('content-type')?.includes('application/json')) {
+      throw new Error(`Сервер вернул неожиданный ответ (HTTP ${response.status}). Проверьте окно server.py.`);
+    }
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);
     if (photoUrl) URL.revokeObjectURL(photoUrl);

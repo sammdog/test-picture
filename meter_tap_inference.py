@@ -6,7 +6,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import onnxruntime as rt
 
 MODEL_DIR = Path(__file__).resolve().parent / "models"
 CANDIDATE_DETECTORS = (
@@ -17,14 +16,42 @@ CANDIDATE_DETECTORS = (
 UNIT = np.float32([[0, 0], [1, 0], [1, 1], [0, 1]])
 
 
+class MeterModelError(RuntimeError):
+    """The runtime or weights for the meter models could not be loaded."""
+
+
+@lru_cache(maxsize=1)
+def meter_runtime():
+    try:
+        import onnxruntime
+    except (ImportError, OSError) as error:
+        raise MeterModelError(
+            "Не удалось загрузить ONNX Runtime. Установите зависимости из "
+            "requirements.txt тем же Python, которым запускаете server.py. "
+            "Подробности в окне сервера."
+        ) from error
+    return onnxruntime
+
+
 @lru_cache(maxsize=9)
 def net(name):
+    rt = meter_runtime()
     options = rt.SessionOptions()
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
-    return rt.InferenceSession(
-        str(MODEL_DIR / name), options, providers=["CPUExecutionProvider"]
-    )
+    try:
+        weights = (MODEL_DIR / name).read_bytes()
+    except OSError as error:
+        raise MeterModelError(
+            f"Файл модели {name} недоступен. Распакуйте архив проекта целиком."
+        ) from error
+    try:
+        return rt.InferenceSession(weights, options, providers=["CPUExecutionProvider"])
+    except Exception as error:
+        raise MeterModelError(
+            f"Не удалось открыть модель {name}. Проверьте установку зависимостей. "
+            "Подробности в окне сервера."
+        ) from error
 
 
 def rectified(image, quad):
@@ -286,6 +313,17 @@ def vision_suggestions(crop, count, fraction, span_search=False):
         "score": ranked[0][0],
         "ranked": [[s, v] for v, s in ranked[:12]],
     }
+
+
+def read_marked_wheels(image, first, last, count):
+    """Rectify the row using the centers of the first and last whole wheels."""
+    pitch = (last - first) / (count - 1)
+    normal = np.float32([-pitch[1], pitch[0]]) * 0.82
+    start, end = first - 0.5 * pitch, last + 0.5 * pitch
+    quad = np.float32([start - normal, end - normal, end + normal, start + normal])
+    return vision_suggestions(rectified(image, quad), count, 1.0, span_search=True)[
+        "candidates"
+    ]
 
 
 def whole_model_window(detector, image, tap, count, limit=3):
